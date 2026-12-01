@@ -937,7 +937,8 @@
 
                         <TextView style="@style/CfgLabel" android:text="Inbound SIP destination" />
                         <EditText android:id="@+id/etCfgInboundDestination" style="@style/CfgField"
-                            android:hint="40181" android:inputType="phone" />
+                            android:hint="40181" android:inputType="phone"
+                            android:importantForAutofill="no" />
 
                         <TextView
                             android:layout_width="match_parent"

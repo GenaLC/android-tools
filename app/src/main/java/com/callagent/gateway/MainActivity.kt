@@ -59,6 +59,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.callagent.gateway.config.OwnNumberSettings
 import com.callagent.gateway.service.CallLogEntry
 import com.callagent.gateway.service.CallLogStore
 import com.callagent.gateway.sip.SipCaStore
@@ -531,12 +532,26 @@ class MainActivity : AppCompatActivity() {
     /** One active SIM, as Settings needs to describe it. */
     private data class SimInfo(val slot: Int, val subId: Int, val caption: String)
 
-    /** Own-number fields on screen, paired with the SIM slot each belongs to.
-     *  Slot -1 is the no-SIM-readable case, bound to the legacy key. */
-    private val ownNumberFields = mutableListOf<Pair<Int, EditText>>()
+    /**
+     * One own-number field on screen.
+     *
+     * [spec] is what the field showed when it was built; the difference
+     * between that and what is in it now is what the user changed, and only
+     * that is written back.
+     */
+    private data class OwnNumberField(
+        val slot: Int,
+        val edit: EditText,
+        val spec: OwnNumberSettings.Field,
+        val caption: TextView,
+        val baseCaption: String
+    )
 
-    private fun ownNumberKey(slot: Int) =
-        if (slot < 0) "own_number" else "own_number_slot_$slot"
+    /** Own-number fields on screen, in slot order.
+     *  Slot -1 is the no-SIM-readable case, bound to the legacy key. */
+    private val ownNumberFields = mutableListOf<OwnNumberField>()
+
+    private fun ownNumberKey(slot: Int) = OwnNumberSettings.key(slot)
 
     /**
      * The SIMs that are actually live, in slot order.
@@ -581,35 +596,42 @@ class MainActivity : AppCompatActivity() {
         ownNumberFields.clear()
 
         val sims = activeSims()
-        if (sims.isEmpty()) {
-            // Nothing readable — still offer one field on the legacy key, so a
-            // device that will not describe its SIMs stays configurable.
-            val row = layoutInflater.inflate(R.layout.item_sim_number, container, false)
-            val et = row.findViewById<EditText>(R.id.etSimNumber)
-            et.setText(prefs.getString("own_number", ""))
-            row.findViewById<TextView>(R.id.tvSimCaption).text = "No active SIM detected"
-            container.addView(row)
-            ownNumberFields += -1 to et
-            return
+        val stored = sims.associate {
+            it.slot to prefs.getString(ownNumberKey(it.slot), "")?.trim().orEmpty()
         }
+        val legacy = prefs.getString(OwnNumberSettings.LEGACY_KEY, "")?.trim().orEmpty()
+        val captions = sims.associate { it.slot to it.caption }
+        val specs = OwnNumberSettings.fields(sims.map { it.slot }, stored, legacy)
 
-        val lowest = sims.first().slot
-        for (sim in sims) {
+        for (spec in specs) {
             val row = layoutInflater.inflate(R.layout.item_sim_number, container, false)
             val et = row.findViewById<EditText>(R.id.etSimNumber)
-            val stored = prefs.getString(ownNumberKey(sim.slot), "").orEmpty()
-            // First run after upgrading there are no per-slot values yet; the
-            // one legacy number belongs to whichever SIM was in use, so offer
-            // it on the lowest active slot rather than making it be retyped.
-            et.setText(
-                stored.ifEmpty {
-                    if (sim.slot == lowest) prefs.getString("own_number", "").orEmpty() else ""
+            val caption = row.findViewById<TextView>(R.id.tvSimCaption)
+            et.setText(spec.shown)
+            val base = if (spec.slot < 0) "No active SIM detected" else captions[spec.slot].orEmpty()
+            val field = OwnNumberField(spec.slot, et, spec, caption, base)
+            // The caption says what the field really holds: a shared number
+            // shown as a fallback, and a value that was changed but not
+            // saved yet.
+            et.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    updateOwnNumberCaption(field)
                 }
-            )
-            row.findViewById<TextView>(R.id.tvSimCaption).text = sim.caption
+            })
             container.addView(row)
-            ownNumberFields += sim.slot to et
+            ownNumberFields += field
+            updateOwnNumberCaption(field)
         }
+    }
+
+    /** Say what the field holds: a shared number, an unsaved change, both. */
+    private fun updateOwnNumberCaption(field: OwnNumberField) {
+        val parts = mutableListOf(field.baseCaption)
+        if (field.spec.fallback) parts += "shared number, not set for this SIM"
+        if (field.edit.text.toString().trim() != field.spec.shown) parts += "not saved"
+        field.caption.text = parts.filter { it.isNotEmpty() }.joinToString("  ·  ")
     }
 
     // ── Update ────────────────────────────────────────────
@@ -943,9 +965,14 @@ class MainActivity : AppCompatActivity() {
         val port = findViewById<EditText>(R.id.etCfgPort).text.toString().trim().toIntOrNull() ?: 5060
         val user = findViewById<EditText>(R.id.etCfgUser).text.toString().trim()
         val pass = findViewById<EditText>(R.id.etCfgPass).text.toString().trim()
-        // The lowest active SIM's number is the one everything that does not
-        // know which SIM it is dealing with will use.
-        val own = ownNumberFields.firstOrNull()?.second?.text?.toString()?.trim().orEmpty()
+        // Only the fields the user actually changed are written.  A field that
+        // merely shows the shared number keeps its own value empty, so the
+        // shared number cannot become this SIM's number behind the user's
+        // back — which is how a line ended up with another line's number.
+        val ownNumberWrites = OwnNumberSettings.save(
+            ownNumberFields.map { it.spec },
+            ownNumberFields.associate { it.slot to it.edit.text.toString().trim() }
+        )
         val auto = findViewById<CheckBox>(R.id.cbCfgAutoconnect).isChecked
         val useStun = findViewById<CheckBox>(R.id.cbCfgUseStun).isChecked
         val translit = findViewById<CheckBox>(R.id.cbCfgTranslit).isChecked
@@ -981,11 +1008,8 @@ class MainActivity : AppCompatActivity() {
             .putInt("port", port)
             .putString("user", user)
             .putString("pass", pass)
-            .putString("own_number", own)
             .also { ed ->
-                ownNumberFields.forEach { (slot, et) ->
-                    ed.putString(ownNumberKey(slot), et.text.toString().trim())
-                }
+                ownNumberWrites.forEach { (key, value) -> ed.putString(key, value) }
             }
             .putBoolean("autoconnect", auto)
             .putBoolean("use_stun", useStun)
@@ -1003,8 +1027,12 @@ class MainActivity : AppCompatActivity() {
             .putString("codec", codec)
             .putInt("agent_vol_step", agentVolStep)
             .apply()
+        val ownSummary = ownNumberFields.joinToString(" ") {
+            val label = if (it.slot < 0) "device" else "SIM${it.slot + 1}"
+            "$label=${it.edit.text.toString().trim().ifEmpty { "—" }}"
+        }
         appendLog(
-            "Config saved: $user@$server:$port (own=${own.ifEmpty { "auto" }}, " +
+            "Config saved: $user@$server:$port (own=$ownSummary, " +
                 "codec=$codec, stun=${if (useStun) "on" else "off"}, " +
                 "tls=${if (tls) "on" else "off"}, " +
                 "srtp=${if (srtp && tls) "on" else "off"}, " +
@@ -1018,7 +1046,21 @@ class MainActivity : AppCompatActivity() {
                 "inbound SIP=${inboundDestination.ifEmpty { "SIM's own number" }}, " +
                     "agent volume ${if (agentVolStep > 0) "+$agentVolStep" else "$agentVolStep"})"
         )
+        // What was written, and what was left alone — a number that changed
+        // on its own has to be traceable from here.
+        appendLog(
+            if (ownNumberWrites.isEmpty()) {
+                "Own numbers: nothing changed ($ownSummary)"
+            } else {
+                "Own numbers: wrote " +
+                    ownNumberWrites.entries.joinToString(", ") { "${it.key}=${it.value}" } +
+                    "  ($ownSummary)"
+            }
+        )
         Toast.makeText(this, "Saved — reconnecting", Toast.LENGTH_SHORT).show()
+        // Rebuild the own-number fields from what was just stored, so the
+        // "not saved" marks go away and the rows show the real state.
+        buildOwnNumberFields(getSharedPreferences("gateway", MODE_PRIVATE))
         // Apply immediately rather than waiting for the next restart.  This
         // has to rebuild the client, not just re-register: the server, port,
         // credentials and STUN choice are all read at bring-up.
