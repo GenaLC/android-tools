@@ -37,6 +37,14 @@ class FleetAgent(
         /** How long to wait for a command before looking around again. */
         private const val POLL_TIMEOUT_MS = 25_000
 
+        /**
+         * The panel's answer to a journal command.  The entries are already
+         * JSON objects; they go into an array, so an empty journal is `[]`
+         * and never a broken document.
+         */
+        internal fun journalResult(entries: List<String>): String =
+            """{"ok":true,"entries":[${entries.joinToString(",")}]}"""
+
         /** For tests: an agent with no network. */
         fun withoutNetwork(telemetry: TelemetrySource, host: FleetHost) =
             FleetAgent(telemetry, host, null)
@@ -115,6 +123,10 @@ class FleetAgent(
 
     /** Run one command; a failure is reported, never thrown. */
     fun handle(commandJson: String) {
+        // A command polled just before stop() must not run after it: the
+        // long-poll sits in a socket read that interrupt() cannot abort, so
+        // the worker can still come back holding a command.
+        if (!started) return
         try {
             val obj = JSONObject(commandJson)
             val name = obj.optString("command")
@@ -143,7 +155,7 @@ class FleetAgent(
             }
             is FleetCommand.Journal -> {
                 val entries = host.journal(command.limit)
-                client?.postResult("""{"ok":true,"entries":${entries.joinToString(",")}}""")
+                client?.postResult(journalResult(entries))
             }
             else -> client?.postResult("""{"ok":true}""")
         }

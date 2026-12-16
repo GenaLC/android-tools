@@ -9,6 +9,7 @@ import android.graphics.drawable.Icon
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -132,6 +133,34 @@ class GatewayService : Service(), FleetHost {
      * the user does not want it, or when building it failed.
      */
     @Volatile private var fleetAgent: FleetAgent? = null
+
+    /**
+     * The Fleet settings changed, so the agent has to be rebuilt or stopped.
+     *
+     * The listener sits on the Fleet preferences file alone, so every
+     * callback is a Fleet change: the switch, the address, the secret.
+     *
+     * It is the service's own listener, so it lives exactly as long as the
+     * service does.  That is what keeps the switch honest — moving it in
+     * the settings reaches the agent that is running and never brings a
+     * gateway up that was not running.
+     */
+    private val fleetSettingsListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            // The work goes onto its own thread: building the agent reads
+            // the imported certificate, and the UI thread must not wait
+            // for a file.
+            thread(name = "fleet-apply") { applyFleetAgent() }
+        }
+
+    /** Guards the agent's life: only one thread may rebuild it at a time. */
+    private val fleetLock = Any()
+
+    /** Set when the service is going away: no agent may start after that. */
+    @Volatile private var fleetGone = false
+
+    /** The settings the running agent was built with, as one string. */
+    @Volatile private var fleetAgentKey: String? = null
 
     // ── Network change detection ────────────────────────
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -355,49 +384,94 @@ class GatewayService : Service(), FleetHost {
             }
         }
         Log.i(TAG, "GatewayService created")
-        startFleetAgent()
+        // The Fleet settings are watched for as long as the service lives:
+        // unchecking the switch has to stop the agent at once — that is the
+        // specification's "one button in the settings", not "at the next
+        // restart of the gateway".
+        getSharedPreferences(FleetSettings.PREFS, Context.MODE_PRIVATE)
+            .registerOnSharedPreferenceChangeListener(fleetSettingsListener)
+        // The agent is built on its own thread: it reads the imported
+        // certificate, and the main thread must not wait for a file.
+        thread(name = "fleet-apply") { applyFleetAgent() }
     }
 
     /**
-     * Start the fleet agent, when the panel connection is wanted.
+     * Build, start or stop the fleet agent to match the settings.
      *
-     * Three things have to be true: the user asked for it, the panel has an
-     * address, and the device has the secret it was given.  Without any of
-     * them there is nothing to talk to, and an agent with no panel would
-     * only spin.
+     * It is the one place that knows the agent's life: onCreate calls it,
+     * and so does the notification that the Fleet settings changed.  The
+     * settings are read afresh every time, so unchecking the switch stops
+     * the agent at once, and a new address or secret rebuilds it with the
+     * new ones.
      *
-     * The whole block is guarded, and the guard is on Throwable rather than
+     * The whole thing is guarded, and the guard is on Throwable rather than
      * on Exception: reading the imported certificate throws
-     * CertificateException on a broken PEM, and that is an Exception, but
-     * the point is that *nothing* here may keep the gateway from coming up.
-     * A failure leaves the agent null — the gateway runs without it.
+     * CertificateException on a broken PEM, and a platform method that
+     * vanished throws an Error — and neither may keep the gateway from
+     * coming up.  A failure leaves the agent null: the gateway runs
+     * without it.
      */
-    private fun startFleetAgent() {
-        try {
-            val fleet = FleetSettings.load(this)
-            val wanted = fleet.enabled &&
-                fleet.serverUrl.isNotBlank() &&
-                fleet.deviceSecret.isNotBlank()
-            if (!wanted) return
-            // One client for the agent, and it is used only by the agent's
-            // own thread: the pairing in the activity builds its own.
-            fleetAgent = FleetAgent(
-                TelemetryCollector(this),
-                this,
-                FleetClient(
-                    fleet.serverUrl,
-                    fleet.deviceId,
-                    fleet.deviceSecret,
-                    SipTrustProvider.current(this)
+    private fun applyFleetAgent() {
+        synchronized(fleetLock) {
+            if (fleetGone) return
+            try {
+                val fleet = FleetSettings.load(this)
+                val wanted = fleet.enabled &&
+                    fleet.serverUrl.isNotBlank() &&
+                    fleet.deviceSecret.isNotBlank()
+                if (!wanted) {
+                    stopFleetAgent()
+                    return
+                }
+                val key = fleetKey(fleet)
+                val current = fleetAgent
+                if (current != null && fleetAgentKey == key) {
+                    // The same settings: the agent that is there is the
+                    // right one, and it only has to be running.
+                    if (!current.running) current.start()
+                    return
+                }
+                // Other settings: the old agent is stopped and a new one is
+                // built with these.
+                stopFleetAgent()
+                val agent = FleetAgent(
+                    TelemetryCollector(this),
+                    this,
+                    FleetClient(
+                        fleet.serverUrl,
+                        fleet.deviceId,
+                        fleet.deviceSecret,
+                        SipTrustProvider.current(this)
+                    )
                 )
-            )
-            fleetAgent?.start()
-            Log.i(TAG, "Fleet agent started")
-        } catch (e: Throwable) {
-            fleetAgent = null
-            Log.w(TAG, "Fleet agent not started: ${e.message}")
+                fleetAgent = agent
+                fleetAgentKey = key
+                agent.start()
+                Log.i(TAG, "Fleet agent started")
+            } catch (e: Throwable) {
+                fleetAgent = null
+                fleetAgentKey = null
+                Log.w(TAG, "Fleet agent not started: ${e.message}")
+            }
         }
     }
+
+    /** Stop the agent and let go of it. */
+    private fun stopFleetAgent() {
+        fleetAgent?.stop()
+        fleetAgent = null
+        fleetAgentKey = null
+    }
+
+    /**
+     * The settings an agent is built with, as one string.
+     *
+     * The address, the device id and the secret are all of them: a change
+     * to any of them means the agent has to be built again.  The switch is
+     * not in here — it decides whether there is an agent at all.
+     */
+    private fun fleetKey(fleet: FleetSettings): String =
+        "${fleet.serverUrl}|${fleet.deviceId}|${fleet.deviceSecret}"
 
     /**
      * Report whether the gateway still holds the default-dialer role.
@@ -1259,17 +1333,52 @@ class GatewayService : Service(), FleetHost {
      * id, which names the message in the outbox and in the log.
      *
      * The line is the same one the service sends from: the default one.
+     *
+     * The journal entry is the one the outgoing SIP path writes, and it
+     * is not optional: the delivery report is looked up by the message id,
+     * so without the entry the message goes out over the air and never
+     * appears in the journal — and the report of its fate has nothing to
+     * update and is quietly lost.
      */
     override fun sendSms(to: String, text: String): String {
         val subId = resolveSubscription(null, null)
         val id = SmsStore.newId()
-        SmsOutbox.add(this, OutboundSms(id, to, text, subId))
+        val measured = measureSms(text)
+        SmsOutbox.add(
+            this,
+            OutboundSms(
+                id = id, to = to, text = text, subId = subId,
+                parts = measured?.parts ?: 0,
+                encoding = measured?.encoding ?: ""
+            )
+        )
+        CallLogStore.addEntry(
+            this,
+            CallLogEntry(
+                direction = "OUT",
+                number = to,
+                timestamp = System.currentTimeMillis(),
+                durationSec = 0,
+                type = CallLogStore.TYPE_SMS,
+                text = text,
+                smsId = id,
+                encoding = measured?.encoding ?: "",
+                parts = measured?.parts ?: 0,
+                status = "pending"
+            )
+        )
         dispatchOutbox()
         return id
     }
 
     /**
      * Run a USSD code and wait for what the operator says.
+     *
+     * The code is prepared the way the UI path prepares it: normalized,
+     * checked against the whitelist, capped at the length the network
+     * carries, and closed with the hash.  Without the hash the network
+     * keeps the session open and never answers, so a perfectly valid
+     * `*100` would only run into the timeout below.
      *
      * The operator answers on the main thread, so the answer has to be
      * waited for: the agent's own thread waits on a latch, ten seconds
@@ -1282,11 +1391,14 @@ class GatewayService : Service(), FleetHost {
      * it to whoever asked.
      */
     override fun sendUssd(code: String): String {
+        val prepared = UssdRequest.prepare(code)
+        if (prepared is UssdRequest.Prepared.Refused) return prepared.reason.describe()
+        val ready = (prepared as UssdRequest.Prepared.Ready).code
         val subId = resolveSubscription(null, null)
         val latch = CountDownLatch(1)
         var response = ""
         var failure = ""
-        GsmCallManager.sendUssd(this, code, subId) { answer, problem ->
+        GsmCallManager.sendUssd(this, ready, subId) { answer, problem ->
             if (problem == null) response = answer ?: "" else failure = problem.describe()
             latch.countDown()
         }
@@ -1684,10 +1796,14 @@ class GatewayService : Service(), FleetHost {
     }
 
     override fun onDestroy() {
-        // The agent first: it is the one thing here that still holds a
-        // thread of its own, and it must be gone before the service is.
-        fleetAgent?.stop()
-        fleetAgent = null
+        // The listener first: nothing may ask for a new agent once the
+        // service is on its way out.
+        getSharedPreferences(FleetSettings.PREFS, Context.MODE_PRIVATE)
+            .unregisterOnSharedPreferenceChangeListener(fleetSettingsListener)
+        fleetGone = true
+        // The agent is the one thing here that still holds a thread of its
+        // own, and it must be gone before the service is.
+        synchronized(fleetLock) { stopFleetAgent() }
         unregisterNetworkCallback()
         stopGateway()
         super.onDestroy()

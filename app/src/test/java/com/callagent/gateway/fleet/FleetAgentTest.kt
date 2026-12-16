@@ -1,5 +1,6 @@
 package com.callagent.gateway.fleet
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -88,5 +89,39 @@ class FleetAgentTest {
         agent.handle("""{"command":"send_sms","args":{"to":"+79001234567","text":"hi"}}""")
         assertTrue(agent.running)
         agent.stop()
+    }
+
+    /** A host that records what the agent asked it to do. */
+    private class CountingHost : FleetHost {
+        var sendSmsCalls = 0
+        override fun sipRegistered(): Boolean = false
+        override fun bridgeStateName(): String = "IDLE"
+        override fun onlineSinceMs(): Long = 0L
+        override fun journal(limit: Int): List<String> = emptyList()
+        override fun sendSms(to: String, text: String): String {
+            sendSmsCalls++
+            return "id"
+        }
+        override fun sendUssd(code: String): String = ""
+    }
+
+    @Test
+    fun `a command that arrives after stop is not executed`() {
+        // The long-poll sits in a socket read that interrupt() cannot abort,
+        // so the worker can still come back holding a command after stop().
+        val host = CountingHost()
+        val agent = FleetAgent.withoutNetwork(BrokenTelemetry(), host)
+        agent.start()
+        agent.stop()
+        agent.handle("""{"command":"send_sms","args":{"to":"+79001234567","text":"hi"}}""")
+        assertEquals(0, host.sendSmsCalls)
+    }
+
+    @Test
+    fun `the journal result is a JSON array`() {
+        val json = FleetAgent.journalResult(listOf("""{"n":"1"}""", """{"n":"2"}"""))
+        assertEquals(2, JSONObject(json).getJSONArray("entries").length())
+        val empty = FleetAgent.journalResult(emptyList())
+        assertEquals(0, JSONObject(empty).getJSONArray("entries").length())
     }
 }

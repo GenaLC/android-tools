@@ -944,6 +944,13 @@ class MainActivity : AppCompatActivity() {
         // The flag is what the agent reads, so this switch is the switch that
         // turns the agent off.  It is written the moment it is moved -- not
         // on the next save of the settings, which may never come.
+        //
+        // The write is the message to the gateway: the running service
+        // watches the Fleet preferences and stops or rebuilds its agent as
+        // soon as this lands, so the switch takes effect at once and not
+        // at the next restart.  It never brings a gateway up that is not
+        // running -- a service that is not there has no agent to stop, and
+        // it reads these settings when it does come up.
         cbFleet.setOnCheckedChangeListener { _, isChecked ->
             val s = FleetSettings.load(this)
             FleetSettings.save(
@@ -1021,6 +1028,10 @@ class MainActivity : AppCompatActivity() {
                     val deviceId = client.pair(
                         code, name, Build.MODEL, Build.VERSION.RELEASE, BuildConfig.VERSION_NAME
                     )
+                    // The write is the message to the gateway as well: the
+                    // running service watches the Fleet preferences and
+                    // rebuilds its agent with the new address and the new
+                    // secret as soon as this lands.
                     FleetSettings.save(this, url, deviceId, secret, name, enabled = enabledAtStart)
                     runOnUiThread { onPairingSucceeded(deviceId, enabledAtStart) }
                 } catch (t: Throwable) {
