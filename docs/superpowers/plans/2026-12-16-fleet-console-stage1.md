@@ -1634,6 +1634,18 @@ class FleetAgentTest {
         override fun sendUssd(code: String): String = throw RuntimeException("host is down")
     }
 
+    /** A host that fails the way the platform does: with an Error, not an
+     *  Exception — a method that vanished on an older release throws
+     *  NoSuchMethodError, and catch (e: Exception) does not contain it. */
+    private class ErrorHost : FleetHost {
+        override fun sipRegistered(): Boolean = throw NoSuchMethodError("platform method is gone")
+        override fun bridgeStateName(): String = throw NoSuchMethodError("platform method is gone")
+        override fun onlineSinceMs(): Long = throw NoSuchMethodError("platform method is gone")
+        override fun journal(limit: Int): List<String> = throw NoSuchMethodError("platform method is gone")
+        override fun sendSms(to: String, text: String): String = throw NoSuchMethodError("platform method is gone")
+        override fun sendUssd(code: String): String = throw NoSuchMethodError("platform method is gone")
+    }
+
     @Test
     fun `a failing host does not stop the agent`() {
         val agent = FleetAgent.withoutNetwork(BrokenTelemetry(), BrokenHost())
@@ -1673,6 +1685,17 @@ class FleetAgentTest {
         assertTrue(agent.running)
         agent.stop()
     }
+
+    @Test
+    fun `an Error in the host cannot take the agent down`() {
+        val agent = FleetAgent.withoutNetwork(BrokenTelemetry(), ErrorHost())
+        agent.start()
+        // The platform fails with an Error, not an Exception: a method that
+        // vanished on this release throws NoSuchMethodError.
+        agent.handle("""{"command":"send_sms","args":{"to":"+79001234567","text":"hi"}}""")
+        assertTrue(agent.running)
+        agent.stop()
+    }
 }
 ```
 
@@ -1695,8 +1718,9 @@ import org.json.JSONObject
  * The device's half of the panel connection.
  *
  * It runs on its own thread and shares nothing with the SIP client except
- * the host interface, which it calls defensively: an exception in the host
- * is caught here, logged, and the agent carries on.  A panel that asks for
+ * the host interface, which it calls defensively: an exception — or an Error,
+ * such as the NoSuchMethodError a platform method that vanished throws — is
+ * caught here, logged, and the agent carries on.  A panel that asks for
  * something impossible must not be able to take the gateway down.
  *
  * There is no Context in here on purpose: the agent learns about the phone
@@ -1759,7 +1783,7 @@ class FleetAgent(
         try {
             sendStatus()
             connected = true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "status failed: ${e.message}")
             connected = false
         }
@@ -1774,7 +1798,7 @@ class FleetAgent(
                 Thread.sleep(STATUS_INTERVAL_MS)
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.w(TAG, "agent pass failed: ${e.message}")
                 try { Thread.sleep(5_000) } catch (i: InterruptedException) { return }
             }
@@ -1813,7 +1837,7 @@ class FleetAgent(
                     """{"ok":false,"error":${JSONObject.quote(parsed.reason)}}"""
                 )
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.w(TAG, "command failed: ${e.message}")
         }
     }
@@ -1844,7 +1868,7 @@ class FleetAgent(
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `./gradlew testDebugUnitTest --tests '*FleetAgentTest*' --no-daemon`
-Expected: BUILD SUCCESSFUL, 4 теста зелёные.
+Expected: BUILD SUCCESSFUL, 5 тестов зелёные.
 
 - [ ] **Step 5: Подключить агента к сервису**
 
