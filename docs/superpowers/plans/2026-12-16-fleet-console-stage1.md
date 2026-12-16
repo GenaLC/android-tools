@@ -866,7 +866,13 @@ git commit -m "feat(fleet): разбор команд панели"
 **Files:**
 - Create: `app/src/main/java/com/callagent/gateway/fleet/FleetSettings.kt`
 - Modify: `app/src/main/res/layout/activity_main.xml` (добавить секцию Fleet)
+- Modify: `app/src/main/res/values/themes.xml` (стили `CfgRow` и `CfgHint`)
 - Modify: `app/src/main/java/com/callagent/gateway/MainActivity.kt` (поле, кнопка «Сопрячь», чекбокс, строка состояния)
+
+**Порядок:** реализуется **после Task 6**. Шаг 4 вызывает `FleetClient` и
+`client.pair(...)`, а этот класс создаёт Task 6 — до него шаг 4 не компилируется.
+Сам Task 6 от Task 5 не зависит (ему нужен только `FleetConfig`), поэтому задачи
+меняются местами без изменения содержания каждой.
 
 **Interfaces:**
 - Consumes: `FleetConfig.normalizeServerUrl`, `FleetConfig.isValidPairingCode`.
@@ -983,6 +989,30 @@ class FleetSettings(
 
 - [ ] **Step 4: Разметка и экран**
 
+Сначала стили, которых в проекте ещё нет: `CfgRow` — горизонтальный ряд под
+кнопку и чекбокс, `CfgHint` — мелкая строка состояния под полями. Добавить в
+`app/src/main/res/values/themes.xml` рядом с `CfgLabel` и `CfgField` (в
+`values-v26` их дублировать не нужно — там переопределён только `CfgField`):
+
+```xml
+    <!-- Fleet row: the pair button next to its checkbox -->
+    <style name="CfgRow">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:orientation">horizontal</item>
+        <item name="android:layout_marginTop">8dp</item>
+    </style>
+
+    <!-- Small status line under the settings fields -->
+    <style name="CfgHint">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:textColor">@color/text_hint</item>
+        <item name="android:layout_marginTop">4dp</item>
+    </style>
+```
+
 В `activity_main.xml` добавить после блока Own number:
 
 ```xml
@@ -1035,6 +1065,7 @@ Expected: BUILD SUCCESSFUL.
 git add app/src/main/java/com/callagent/gateway/fleet/FleetSettings.kt \
         app/src/test/java/com/callagent/gateway/fleet/FleetSettingsTest.kt \
         app/src/main/res/layout/activity_main.xml \
+        app/src/main/res/values/themes.xml \
         app/src/main/java/com/callagent/gateway/MainActivity.kt
 git commit -m "feat(fleet): раздел настроек панели и привязка устройства"
 ```
