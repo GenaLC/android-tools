@@ -372,6 +372,9 @@ class MainActivity : AppCompatActivity() {
         // for it here is immune to that staleness.
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         setContentView(R.layout.activity_main)
+        // The pairing answers on the activity that is alive now, not on the
+        // one it was started from.
+        liveActivity = this
 
         // Tab containers
         tabbedRoot = findViewById(R.id.tabbedRoot)
@@ -936,10 +939,29 @@ class MainActivity : AppCompatActivity() {
         val fleet = FleetSettings.load(this)
         findViewById<EditText>(R.id.etFleetUrl).setText(fleet.serverUrl)
         findViewById<EditText>(R.id.etFleetName).setText(fleet.deviceName)
-        findViewById<CheckBox>(R.id.cbFleetEnabled).isChecked = fleet.enabled
-        findViewById<TextView>(R.id.tvFleetState).text =
-            if (fleet.paired) "Paired: ${fleet.deviceId}" else "Not paired"
-        findViewById<Button>(R.id.btnFleetPair).setOnClickListener { pairWithPanel() }
+        val cbFleet = findViewById<CheckBox>(R.id.cbFleetEnabled)
+        cbFleet.isChecked = fleet.enabled
+        // The flag is what the agent reads, so this switch is the switch that
+        // turns the agent off.  It is written the moment it is moved -- not
+        // on the next save of the settings, which may never come.
+        cbFleet.setOnCheckedChangeListener { _, isChecked ->
+            val s = FleetSettings.load(this)
+            FleetSettings.save(
+                this, s.serverUrl, s.deviceId, s.deviceSecret, s.deviceName, isChecked
+            )
+        }
+        val btnPair = findViewById<Button>(R.id.btnFleetPair)
+        btnPair.setOnClickListener { pairWithPanel() }
+        val fleetState = findViewById<TextView>(R.id.tvFleetState)
+        if (pairingInFlight) {
+            // A pairing is on its way.  The screen says so and the button
+            // stays off, so a second tap cannot send a second request with
+            // the same one-time code.
+            btnPair.isEnabled = false
+            fleetState.text = "Pairing…"
+        } else {
+            fleetState.text = if (fleet.paired) "Paired: ${fleet.deviceId}" else "Not paired"
+        }
 
         switchTab("config")
     }
@@ -953,8 +975,16 @@ class MainActivity : AppCompatActivity() {
      *
      * Nothing is stored unless the panel answered with a device id: a refused
      * pairing leaves the device exactly as it was.
+     *
+     * The thread is a daemon: the pairing is worth less than the process,
+     * and a thread that outlives the screen it was started from must not
+     * hold the app up on the way out.
      */
     private fun pairWithPanel() {
+        if (pairingInFlight) {
+            Toast.makeText(this, "Pairing is already in progress", Toast.LENGTH_SHORT).show()
+            return
+        }
         val rawUrl = findViewById<EditText>(R.id.etFleetUrl).text.toString().trim()
         val name = findViewById<EditText>(R.id.etFleetName).text.toString().trim()
         val code = findViewById<EditText>(R.id.etFleetPairCode).text.toString().trim()
@@ -965,32 +995,63 @@ class MainActivity : AppCompatActivity() {
         // The address is stored and used in its normalised form: the client
         // has to be able to open it, and a bare host is not a URL.
         val url = FleetConfig.normalizeServerUrl(rawUrl) ?: return
-        val button = findViewById<Button>(R.id.btnFleetPair)
-        button.isEnabled = false
-        Thread {
+        // The checkbox is read here, on the UI thread, before the thread
+        // starts: the flag that is saved belongs to the pairing that starts
+        // now, not to whatever the admin moves while the request is away.
+        val enabledAtStart = findViewById<CheckBox>(R.id.cbFleetEnabled).isChecked
+        pairingInFlight = true
+        findViewById<Button>(R.id.btnFleetPair).isEnabled = false
+        findViewById<TextView>(R.id.tvFleetState).text = "Pairing…"
+        Thread({
             try {
                 val secret = FleetConfig.newDeviceSecret()
                 val client = FleetClient(url, "", secret, SipTrustProvider.current(this))
                 val deviceId = client.pair(
                     code, name, Build.MODEL, Build.VERSION.RELEASE, BuildConfig.VERSION_NAME
                 )
-                FleetSettings.save(this, url, deviceId, secret, name, enabled = true)
-                runOnUiThread {
-                    button.isEnabled = true
-                    findViewById<CheckBox>(R.id.cbFleetEnabled).isChecked = true
-                    findViewById<TextView>(R.id.tvFleetState).text = "Paired: $deviceId"
-                    Toast.makeText(this, "Paired with the panel", Toast.LENGTH_SHORT).show()
-                }
+                FleetSettings.save(this, url, deviceId, secret, name, enabled = enabledAtStart)
+                runOnUiThread { onPairingSucceeded(deviceId, enabledAtStart) }
             } catch (e: Exception) {
                 // The panel's own reason travels in the message of the
                 // exception; the state line is left as it was, because
                 // nothing was paired.
-                runOnUiThread {
-                    button.isEnabled = true
-                    Toast.makeText(this, e.message ?: "The panel did not answer", Toast.LENGTH_LONG).show()
-                }
+                runOnUiThread { onPairingFailed(e.message) }
             }
-        }.start()
+        }, "fleet-pair").apply { isDaemon = true; start() }
+    }
+
+    /**
+     * The panel answered: the device has a line now.
+     *
+     * The answer goes to the activity that is alive now.  The pairing may
+     * outlive the screen it started from -- a rotation or a return from the
+     * background destroys the activity -- and a dead screen is no place to
+     * show the result.
+     */
+    private fun onPairingSucceeded(deviceId: String, enabled: Boolean) {
+        pairingInFlight = false
+        val screen = liveActivity ?: return
+        screen.findViewById<Button>(R.id.btnFleetPair).isEnabled = true
+        screen.findViewById<CheckBox>(R.id.cbFleetEnabled).isChecked = enabled
+        screen.findViewById<TextView>(R.id.tvFleetState).text = "Paired: $deviceId"
+        // The code is one-time: it does not stay in the field.
+        screen.findViewById<EditText>(R.id.etFleetPairCode).setText("")
+        Toast.makeText(screen, "Paired with the panel", Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * The panel did not answer with a device: nothing was paired.
+     *
+     * The state line keeps saying what it said -- the device is in the state
+     * it was in before the attempt.
+     */
+    private fun onPairingFailed(message: String?) {
+        pairingInFlight = false
+        val screen = liveActivity ?: return
+        screen.findViewById<Button>(R.id.btnFleetPair).isEnabled = true
+        Toast.makeText(
+            screen, message ?: "The panel did not answer", Toast.LENGTH_LONG
+        ).show()
     }
 
     /** Why the pairing was not even attempted: the address or the code is wrong. */
@@ -1945,6 +2006,14 @@ class MainActivity : AppCompatActivity() {
         unregisterReceiver(statusReceiver)
     }
 
+    override fun onDestroy() {
+        // This screen is going away: a pairing that is still on its way has
+        // to answer on the next one.  The identity check keeps a late
+        // onDestroy of the old activity from clearing the new one.
+        if (liveActivity === this) liveActivity = null
+        super.onDestroy()
+    }
+
     // ── Config Dialog ────────────────────────────────────
 
     // ── Info Dialog ─────────────────────────────────────
@@ -2500,5 +2569,24 @@ class MainActivity : AppCompatActivity() {
         private const val REQ_PERMS = 100
         private const val REQ_DEFAULT_DIALER = 101
         private const val MAX_CALL_LOG = 20
+
+        /**
+         * Set while a pairing request is on its way.
+         *
+         * The flag is static on purpose: the pairing outlives the screen it
+         * started from.  A screen that was recreated in the meantime must not
+         * offer a second pairing with the same one-time code.
+         */
+        @Volatile
+        private var pairingInFlight = false
+
+        /**
+         * The activity that is alive right now.
+         *
+         * The answer of the panel belongs on the screen that is there, not
+         * on the one that sent the request.
+         */
+        @Volatile
+        private var liveActivity: MainActivity? = null
     }
 }

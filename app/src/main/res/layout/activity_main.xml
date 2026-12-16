@@ -683,8 +683,10 @@
                             android:hint="Pairing code from the panel" android:inputType="number"
                             android:importantForAutofill="no" />
                         <LinearLayout style="@style/CfgRow">
-                            <Button android:id="@+id/btnFleetPair" android:text="Pair with the panel" />
-                            <CheckBox android:id="@+id/cbFleetEnabled" android:text="Report to the panel" />
+                            <Button android:id="@+id/btnFleetPair" android:text="Pair with the panel"
+                                android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                            <CheckBox android:id="@+id/cbFleetEnabled" android:text="Report to the panel"
+                                android:layout_width="wrap_content" android:layout_height="wrap_content" />
                         </LinearLayout>
                         <TextView android:id="@+id/tvFleetState" style="@style/CfgHint"
                             android:text="Not paired" />
