@@ -109,7 +109,8 @@ class FleetClient(
         connection.setRequestProperty("Authorization", "Bearer $deviceSecret")
         connection.setRequestProperty("Content-Type", "application/json")
         connection.setRequestProperty("User-Agent", "devicetools")
-        connection.connect()
+        // Not connected here on purpose: setDoOutput() throws once the
+        // connection is open, and post() sets it after open() returns.
         connection
     } catch (e: Exception) {
         null
