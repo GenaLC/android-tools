@@ -1061,8 +1061,10 @@ class FleetSettings(
     android:hint="Pairing code from the panel" android:inputType="number"
     android:importantForAutofill="no" />
 <LinearLayout style="@style/CfgRow">
-    <Button android:id="@+id/btnFleetPair" android:text="Pair with the panel" />
-    <CheckBox android:id="@+id/cbFleetEnabled" android:text="Report to the panel" />
+    <Button android:id="@+id/btnFleetPair" android:text="Pair with the panel"
+        android:layout_width="wrap_content" android:layout_height="wrap_content" />
+    <CheckBox android:id="@+id/cbFleetEnabled" android:text="Report to the panel"
+        android:layout_width="wrap_content" android:layout_height="wrap_content" />
 </LinearLayout>
 <TextView android:id="@+id/tvFleetState" style="@style/CfgHint"
     android:text="Not paired" />
@@ -1071,19 +1073,35 @@ class FleetSettings(
 В `MainActivity`:
 - в `openConfigView()` — заполнить поля из `FleetSettings.load(this)`, чекбокс
   `cbFleetEnabled`, а `tvFleetState` показать как «Paired: `<id>`», если
-  `FleetSettings.load(this).paired`, иначе «Not paired»;
+  `FleetSettings.load(this).paired`, иначе «Not paired»; пока привязка идёт
+  (см. ниже), кнопка `btnFleetPair` остаётся выключенной, а `tvFleetState`
+  показывает «Pairing…»;
+- чекбокс `cbFleetEnabled` — при переключении флаг сохраняется сразу:
+  `FleetSettings.save(this, s.serverUrl, s.deviceId, s.deviceSecret, s.deviceName, isChecked)`,
+  где `s = FleetSettings.load(this)`. Флаг читает агент (Task 8), поэтому снятый
+  чекбокс — это и есть «выключить агента одной кнопкой в настройках»
+  (спецификация §12); без сопряжения он лишь запоминает намерение;
 - кнопка `btnFleetPair` — проверить `FleetSettings.isReady(url, code)`, иначе показать
-  тост с причиной;
+  тост с причиной; если привязка уже идёт — тост «Pairing is already in progress»
+  и ничего не отправлять;
 - при успехе (в отдельном потоке, чтобы не блокировать UI):
   1. `val secret = FleetConfig.newDeviceSecret()`;
   2. `val client = FleetClient(url, "", secret, SipTrustProvider.current(this))`;
   3. `val deviceId = client.pair(code, name, Build.MODEL, Build.VERSION.RELEASE, BuildConfig.VERSION_NAME)` —
      панель назначает идентификатор линии и отвечает им;
-  4. `FleetSettings.save(this, url, deviceId, secret, name, enabled = true)`;
-  5. `tvFleetState` → «Paired: `<deviceId>`».
+  4. `FleetSettings.save(this, url, deviceId, secret, name, enabled = enabledAtStart)` —
+     `enabledAtStart` читается с чекбокса **до** запуска потока, не из потока;
+  5. `tvFleetState` → «Paired: `<deviceId>`», поле кода очистить.
+
+Поток привязки — именованный демон: `Thread({ … }, "fleet-pair").apply { isDaemon = true; start() }`.
+Признак «привязка идёт» — `@Volatile`-флаг в `companion object` `MainActivity`: пока он
+взведён, `openConfigView()` не включает кнопку заново. Иначе пересоздание экрана
+(поворот, возврат из фона) посреди привязки оставит кнопку активной, и второй тап
+отправит второй `/agent/pair` с тем же одноразовым кодом.
 
 Привязку делает интерфейс, а не агент: агент — это только ритм «отчёт → команда».
-`FleetSettings.clearSecret(context)` — кнопка «забыть панель».
+`FleetSettings.clearSecret(context)` в этой задаче к UI не подключается: отозвать
+устройство панель может сама, отказав ему по секрету.
 
 - [ ] **Step 5: Убедиться, что тест проходит и проект собирается**
 
