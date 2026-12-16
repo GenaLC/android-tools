@@ -30,6 +30,23 @@ data class FleetStatus(
     val collectedAtMs: Long
 )
 
+/** The network generation a SIM is on, in words the panel shows. */
+object FleetNetwork {
+
+    fun name(networkType: Int): String = when (networkType) {
+        android.telephony.TelephonyManager.NETWORK_TYPE_NR -> "5G"
+        android.telephony.TelephonyManager.NETWORK_TYPE_LTE -> "LTE"
+        android.telephony.TelephonyManager.NETWORK_TYPE_HSPAP,
+        android.telephony.TelephonyManager.NETWORK_TYPE_HSPA,
+        android.telephony.TelephonyManager.NETWORK_TYPE_HSDPA,
+        android.telephony.TelephonyManager.NETWORK_TYPE_UMTS -> "HSPA"
+        android.telephony.TelephonyManager.NETWORK_TYPE_GPRS,
+        android.telephony.TelephonyManager.NETWORK_TYPE_EDGE -> "EDGE"
+        android.telephony.TelephonyManager.NETWORK_TYPE_CDMA -> "CDMA"
+        else -> "нет сети"
+    }
+}
+
 /** The status as the panel reads it. */
 object FleetStatusJson {
 
