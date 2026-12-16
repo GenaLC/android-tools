@@ -44,4 +44,18 @@ class CommandRouterTest {
         assertEquals(FleetCommand.ListenStart, (CommandRouter.parse("listen_start", "{}") as Parsed.Ok).command)
         assertEquals(FleetCommand.ListenStop, (CommandRouter.parse("listen_stop", "{}") as Parsed.Ok).command)
     }
+
+    @Test
+    fun `a field that is not a string is refused`() {
+        assertTrue(CommandRouter.parse("ussd", """{"code":123}""") is Parsed.Err)
+        assertTrue(CommandRouter.parse("send_sms", """{"to":123,"text":"hi"}""") is Parsed.Err)
+        assertTrue(CommandRouter.parse("text", """{"text":true}""") is Parsed.Err)
+    }
+
+    @Test
+    fun `an explicit null is not a value`() {
+        assertTrue(CommandRouter.parse("ussd", """{"code":null}""") is Parsed.Err)
+        assertTrue(CommandRouter.parse("send_sms", """{"to":null,"text":"hi"}""") is Parsed.Err)
+        assertTrue(CommandRouter.parse("text", """{"text":null}""") is Parsed.Err)
+    }
 }

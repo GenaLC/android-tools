@@ -26,9 +26,10 @@ sealed class Parsed {
 /**
  * Turns the panel's command into something the device can carry out.
  *
- * Everything is checked here, before the command reaches anything that
- * touches the radio: a panel that asks for a tap outside the screen gets an
- * error, not a stray event.
+ * Shapes and types are checked here, before the command reaches anything that
+ * touches the radio: a field that is not a string, or a tap that names a
+ * negative coordinate, gets an error, not a stray event.  Bounds against the
+ * real screen stay with the executor — the parser does not know the size.
  */
 object CommandRouter {
 
@@ -43,12 +44,12 @@ object CommandRouter {
         }
         return when (name) {
             "send_sms" -> {
-                val to = args.optString("to").trim()
-                val text = args.optString("text")
-                if (to.isEmpty()) Parsed.Err("no recipient") else Parsed.Ok(FleetCommand.SendSms(to, text))
+                val to = text(args, "to").trim()
+                val body = text(args, "text")
+                if (to.isEmpty()) Parsed.Err("no recipient") else Parsed.Ok(FleetCommand.SendSms(to, body))
             }
             "ussd" -> {
-                val code = args.optString("code").trim()
+                val code = text(args, "code").trim()
                 if (code.isEmpty()) Parsed.Err("no code") else Parsed.Ok(FleetCommand.Ussd(code))
             }
             "journal" -> Parsed.Ok(FleetCommand.Journal(limit(args)))
@@ -75,13 +76,25 @@ object CommandRouter {
                 if (code < 0) Parsed.Err("no key code") else Parsed.Ok(FleetCommand.Key(code))
             }
             "text" -> {
-                val text = args.optString("text")
-                if (text.isEmpty()) Parsed.Err("no text") else Parsed.Ok(FleetCommand.Text(text))
+                val body = text(args, "text")
+                if (body.isEmpty()) Parsed.Err("no text") else Parsed.Ok(FleetCommand.Text(body))
             }
             "listen_start" -> Parsed.Ok(FleetCommand.ListenStart)
             "listen_stop" -> Parsed.Ok(FleetCommand.ListenStop)
             else -> Parsed.Err("unknown command '$name'")
         }
+    }
+
+    /**
+     * A string field, or "" when it is absent, null or not a string.
+     *
+     * The value itself is read instead of asking org.json for a string:
+     * Android's JSONObject turns an explicit null into the text "null", so
+     * optString alone would let a panel dial the USSD code "null".
+     */
+    private fun text(args: JSONObject, key: String): String {
+        val value = args.opt(key)
+        return if (value is String) value else ""
     }
 
     private fun limit(args: JSONObject): Int =
