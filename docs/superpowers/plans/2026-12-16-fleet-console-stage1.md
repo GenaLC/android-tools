@@ -1607,6 +1607,7 @@ git commit -m "feat(fleet): сбор телеметрии — заряд, SIM, �
 ```kotlin
 package com.callagent.gateway.fleet
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -1696,6 +1697,40 @@ class FleetAgentTest {
         assertTrue(agent.running)
         agent.stop()
     }
+
+    /** A host that records what the agent asked it to do. */
+    private class CountingHost : FleetHost {
+        var sendSmsCalls = 0
+        override fun sipRegistered(): Boolean = false
+        override fun bridgeStateName(): String = "IDLE"
+        override fun onlineSinceMs(): Long = 0L
+        override fun journal(limit: Int): List<String> = emptyList()
+        override fun sendSms(to: String, text: String): String {
+            sendSmsCalls++
+            return "id"
+        }
+        override fun sendUssd(code: String): String = ""
+    }
+
+    @Test
+    fun `a command that arrives after stop is not executed`() {
+        // The long-poll sits in a socket read that interrupt() cannot abort,
+        // so the worker can still come back holding a command after stop().
+        val host = CountingHost()
+        val agent = FleetAgent.withoutNetwork(BrokenTelemetry(), host)
+        agent.start()
+        agent.stop()
+        agent.handle("""{"command":"send_sms","args":{"to":"+79001234567","text":"hi"}}""")
+        assertEquals(0, host.sendSmsCalls)
+    }
+
+    @Test
+    fun `the journal result is a JSON array`() {
+        val json = FleetAgent.journalResult(listOf("""{"n":"1"}""", """{"n":"2"}"""))
+        assertEquals(2, JSONObject(json).getJSONArray("entries").length())
+        val empty = FleetAgent.journalResult(emptyList())
+        assertEquals(0, JSONObject(empty).getJSONArray("entries").length())
+    }
 }
 ```
 
@@ -1747,6 +1782,14 @@ class FleetAgent(
 
         /** How long to wait for a command before looking around again. */
         private const val POLL_TIMEOUT_MS = 25_000
+
+        /**
+         * The panel's answer to a journal command.  The entries are already
+         * JSON objects; they go into an array, so an empty journal is `[]`
+         * and never a broken document.
+         */
+        internal fun journalResult(entries: List<String>): String =
+            """{"ok":true,"entries":[${entries.joinToString(",")}]}"""
 
         /** For tests: an agent with no network. */
         fun withoutNetwork(telemetry: TelemetrySource, host: FleetHost) =
@@ -1826,6 +1869,10 @@ class FleetAgent(
 
     /** Run one command; a failure is reported, never thrown. */
     fun handle(commandJson: String) {
+        // A command polled just before stop() must not run after it: the
+        // long-poll sits in a socket read that interrupt() cannot abort, so
+        // the worker can still come back holding a command.
+        if (!started) return
         try {
             val obj = JSONObject(commandJson)
             val name = obj.optString("command")
@@ -1854,7 +1901,7 @@ class FleetAgent(
             }
             is FleetCommand.Journal -> {
                 val entries = host.journal(command.limit)
-                client?.postResult("""{"ok":true,"entries":${entries.joinToString(",")}}""")
+                client?.postResult(journalResult(entries))
             }
             else -> client?.postResult("""{"ok":true}""")
         }
@@ -1868,7 +1915,7 @@ class FleetAgent(
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `./gradlew testDebugUnitTest --tests '*FleetAgentTest*' --no-daemon`
-Expected: BUILD SUCCESSFUL, 5 тестов зелёные.
+Expected: BUILD SUCCESSFUL, 7 тестов зелёные.
 
 - [ ] **Step 5: Подключить агента к сервису**
 
@@ -1898,8 +1945,8 @@ Expected: BUILD SUCCESSFUL, 5 тестов зелёные.
     где `jsonOf` собирает `JSONObject` с полями `direction`, `number`, `timestamp`,
     `duration`, `type`, `text`, `status` — записи `TYPE_CALL` и `TYPE_SMS` лежат
     в одном списке, отдельная история SMS не нужна;
-  - `sendSms(to, text)` → `SmsOutbox.add(this, OutboundSms(SmsStore.newId(), to, text, subId))` + `dispatchOutbox()`;
-  - `sendUssd(code)` → `GsmCallManager.sendUssd(this, code, subId) { response, failure -> … }` с ответом через `CountDownLatch` (таймаут 10 с).
+  - `sendSms(to, text)` → `SmsOutbox.add(this, OutboundSms(SmsStore.newId(), to, text, subId))` + `dispatchOutbox()`; **и обязательно та же запись в журнал, которую пишет исходящий путь SIP** (`CallLogStore.addEntry` с `direction = "OUT"`, `type = TYPE_SMS`, `smsId = id`, `status = "pending"`, …). Без неё сообщение уходит в эфир, но не появляется в `journal()`, а отчёт о доставке (`SmsSendReceiver` → `CallLogStore.updateSms`) не находит запись с этим `smsId` и молча теряется;
+  - `sendUssd(code)` → `GsmCallManager.sendUssd(this, code, subId) { response, failure -> … }` с ответом через `CountDownLatch` (таймаут 10 с). **Код перед отправкой готовится так же, как в пути UI** (`UssdRequest.prepare`: нормализация, белый список `^[0-9*#]+$`, предел 182 символа, завершающий `#`) — без завершающего `#` сеть держит сессию открытой и не отвечает, то есть валидный `*100` упрётся в таймаут.
   - `subId` в обоих случаях — `resolveSubscription(null, null)`: тот же выбор линии, что у исходящих SMS сервиса; второй способ выбора линии не заводить.
   - В `GatewayService` уже есть приватный `sendUssd(rawCode: String, subscriptionId: Int)` — он вещает результат и к `FleetHost` отношения не имеет: не переименовывать и не удалять (сигнатуры разные, это перегрузка).
 - в `onDestroy` — `fleetAgent?.stop()`.
@@ -1916,6 +1963,7 @@ Expected: BUILD SUCCESSFUL, 5 тестов зелёные.
 ```bash
 git add app/src/main/java/com/callagent/gateway/fleet/ \
         app/src/main/java/com/callagent/gateway/service/GatewayService.kt \
+        app/src/main/java/com/callagent/gateway/MainActivity.kt \
         app/src/test/java/com/callagent/gateway/fleet/FleetAgentTest.kt
 git commit -m "feat(fleet): агент телеметрии в сервисе шлюза"
 ```
