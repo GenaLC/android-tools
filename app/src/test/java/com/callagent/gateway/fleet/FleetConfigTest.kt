@@ -31,11 +31,37 @@ class FleetConfigTest {
     }
 
     @Test
+    fun `an address with credentials is refused`() {
+        assertNull(FleetConfig.normalizeServerUrl("https://user:pass@fleet.example.com"))
+    }
+
+    @Test
+    fun `an address that hides a foreign host is refused`() {
+        assertNull(FleetConfig.normalizeServerUrl("fleet.example.com@evil.example.com"))
+    }
+
+    @Test
+    fun `an address with a path is refused`() {
+        assertNull(FleetConfig.normalizeServerUrl("https://fleet.example.com/api"))
+    }
+
+    @Test
+    fun `an address that is not a host is refused`() {
+        assertNull(FleetConfig.normalizeServerUrl("https://not a host"))
+    }
+
+    @Test
     fun `a pairing code is six digits`() {
         assertTrue(FleetConfig.isValidPairingCode("123456"))
         assertFalse(FleetConfig.isValidPairingCode("12345"))
         assertFalse(FleetConfig.isValidPairingCode("1234567"))
         assertFalse(FleetConfig.isValidPairingCode("12345a"))
+    }
+
+    @Test
+    fun `a pairing code is made of ordinary digits only`() {
+        assertFalse(FleetConfig.isValidPairingCode("١٢٣٤٥٦"))
+        assertFalse(FleetConfig.isValidPairingCode("１２３４５６"))
     }
 
     @Test
