@@ -744,8 +744,29 @@ class CommandRouterTest {
         assertEquals(FleetCommand.ListenStart, (CommandRouter.parse("listen_start", "{}") as Parsed.Ok).command)
         assertEquals(FleetCommand.ListenStop, (CommandRouter.parse("listen_stop", "{}") as Parsed.Ok).command)
     }
+
+    @Test
+    fun `a field that is not a string is refused`() {
+        assertTrue(CommandRouter.parse("ussd", """{"code":123}""") is Parsed.Err)
+        assertTrue(CommandRouter.parse("send_sms", """{"to":123,"text":"hi"}""") is Parsed.Err)
+        assertTrue(CommandRouter.parse("text", """{"text":true}""") is Parsed.Err)
+    }
+
+    @Test
+    fun `an explicit null is not a value`() {
+        assertTrue(CommandRouter.parse("ussd", """{"code":null}""") is Parsed.Err)
+        assertTrue(CommandRouter.parse("send_sms", """{"to":null,"text":"hi"}""") is Parsed.Err)
+        assertTrue(CommandRouter.parse("text", """{"text":null}""") is Parsed.Err)
+    }
 }
 ```
+
+Тест `an explicit null is not a value` на JVM не краснеет: в test-скоупе лежит
+эталонный `org.json`, который для явного `null` возвращает пустую строку, тогда
+как Android-овский `JSONObject` возвращает строку `"null"`. На старой реализации
+краснеет тест `a field that is not a string is refused` — эталонный `org.json`
+отдаёт число как строку, и старая проверка его принимала. Оба нужны: первый
+фиксирует контракт, второй ловит расхождение, которое видно только на устройстве.
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
@@ -783,9 +804,10 @@ sealed class Parsed {
 /**
  * Turns the panel's command into something the device can carry out.
  *
- * Everything is checked here, before the command reaches anything that
- * touches the radio: a panel that asks for a tap outside the screen gets an
- * error, not a stray event.
+ * Shapes and types are checked here, before the command reaches anything that
+ * touches the radio: a field that is not a string, or a tap that names a
+ * negative coordinate, gets an error, not a stray event.  Bounds against the
+ * real screen stay with the executor — the parser does not know the size.
  */
 object CommandRouter {
 
@@ -800,12 +822,12 @@ object CommandRouter {
         }
         return when (name) {
             "send_sms" -> {
-                val to = args.optString("to").trim()
-                val text = args.optString("text")
-                if (to.isEmpty()) Parsed.Err("no recipient") else Parsed.Ok(FleetCommand.SendSms(to, text))
+                val to = text(args, "to").trim()
+                val body = text(args, "text")
+                if (to.isEmpty()) Parsed.Err("no recipient") else Parsed.Ok(FleetCommand.SendSms(to, body))
             }
             "ussd" -> {
-                val code = args.optString("code").trim()
+                val code = text(args, "code").trim()
                 if (code.isEmpty()) Parsed.Err("no code") else Parsed.Ok(FleetCommand.Ussd(code))
             }
             "journal" -> Parsed.Ok(FleetCommand.Journal(limit(args)))
@@ -832,13 +854,25 @@ object CommandRouter {
                 if (code < 0) Parsed.Err("no key code") else Parsed.Ok(FleetCommand.Key(code))
             }
             "text" -> {
-                val text = args.optString("text")
-                if (text.isEmpty()) Parsed.Err("no text") else Parsed.Ok(FleetCommand.Text(text))
+                val body = text(args, "text")
+                if (body.isEmpty()) Parsed.Err("no text") else Parsed.Ok(FleetCommand.Text(body))
             }
             "listen_start" -> Parsed.Ok(FleetCommand.ListenStart)
             "listen_stop" -> Parsed.Ok(FleetCommand.ListenStop)
             else -> Parsed.Err("unknown command '$name'")
         }
+    }
+
+    /**
+     * A string field, or "" when it is absent, null or not a string.
+     *
+     * The value itself is read instead of asking org.json for a string:
+     * Android's JSONObject turns an explicit null into the text "null", so
+     * optString alone would let a panel dial the USSD code "null".
+     */
+    private fun text(args: JSONObject, key: String): String {
+        val value = args.opt(key)
+        return if (value is String) value else ""
     }
 
     private fun limit(args: JSONObject): Int =
@@ -849,7 +883,7 @@ object CommandRouter {
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `./gradlew testDebugUnitTest --tests '*CommandRouterTest*' --no-daemon`
-Expected: BUILD SUCCESSFUL, 6 тестов зелёные.
+Expected: BUILD SUCCESSFUL, 8 тестов зелёные.
 
 - [ ] **Step 5: Закоммитить**
 
