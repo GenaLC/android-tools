@@ -515,6 +515,11 @@ git commit -m "feat(fleet): телеметрия линии и шкала уро
 готовый `device_id` и сохраняет его. Телефон генерирует только **секрет** — он уходит
 на панель один раз и хранится там в виде sha256.
 
+Адрес панели решает, **куда уйдёт секрет устройства**, поэтому проверка строгая:
+только схема http/https, только хост, без логина с паролем, без пути и без запроса.
+`http://` остаётся допустимым — так поднимают панель в локальной сети, — и тогда
+секрет идёт по сети открытым текстом.
+
 - [ ] **Step 1: Написать падающий тест**
 
 ```kotlin
@@ -551,11 +556,37 @@ class FleetConfigTest {
     }
 
     @Test
+    fun `an address with credentials is refused`() {
+        assertNull(FleetConfig.normalizeServerUrl("https://user:pass@fleet.example.com"))
+    }
+
+    @Test
+    fun `an address that hides a foreign host is refused`() {
+        assertNull(FleetConfig.normalizeServerUrl("fleet.example.com@evil.example.com"))
+    }
+
+    @Test
+    fun `an address with a path is refused`() {
+        assertNull(FleetConfig.normalizeServerUrl("https://fleet.example.com/api"))
+    }
+
+    @Test
+    fun `an address that is not a host is refused`() {
+        assertNull(FleetConfig.normalizeServerUrl("https://not a host"))
+    }
+
+    @Test
     fun `a pairing code is six digits`() {
         assertTrue(FleetConfig.isValidPairingCode("123456"))
         assertFalse(FleetConfig.isValidPairingCode("12345"))
         assertFalse(FleetConfig.isValidPairingCode("1234567"))
         assertFalse(FleetConfig.isValidPairingCode("12345a"))
+    }
+
+    @Test
+    fun `a pairing code is made of ordinary digits only`() {
+        assertFalse(FleetConfig.isValidPairingCode("١٢٣٤٥٦"))
+        assertFalse(FleetConfig.isValidPairingCode("１２３４５６"))
     }
 
     @Test
@@ -578,22 +609,28 @@ Expected: FAILED — `Unresolved reference: FleetConfig`.
 ```kotlin
 package com.callagent.gateway.fleet
 
+import java.net.URI
 import java.security.SecureRandom
 
 /**
  * How the device reaches the panel, and how the panel knows it is talking to
  * the device it thinks it is.
  *
- * The secret is generated here and never leaves the phone except over TLS:
- * the panel stores only its hash.
+ * The secret is generated here and never leaves the phone except over the
+ * link to the panel: with an https address it travels over TLS, while an
+ * explicit http address is kept for a panel on the local network — there the
+ * secret travels in the clear.
  */
 object FleetConfig {
 
     private val random = SecureRandom()
 
     /**
-     * The panel's address.  A bare host means https — the panel is only ever
-     * reachable over TLS, because the secret crosses this link.
+     * The panel's address.  A bare host means https, because the secret
+     * crosses this link.
+     *
+     * The address decides where the secret is sent, so it has to name a host
+     * and nothing else: credentials, a path or a query are refused.
      */
     fun normalizeServerUrl(raw: String): String? {
         val trimmed = raw.trim()
@@ -601,14 +638,27 @@ object FleetConfig {
         val withScheme = if (trimmed.contains("://")) trimmed else "https://$trimmed"
         val scheme = withScheme.substringBefore("://").lowercase()
         if (scheme != "http" && scheme != "https") return null
-        val host = withScheme.substringAfter("://").trim('/')
+        val rest = withScheme.substringAfter("://").trim('/')
+        if (rest.isEmpty()) return null
+        val uri = try {
+            URI("$scheme://$rest")
+        } catch (e: Exception) {
+            return null
+        }
+        if (uri.userInfo != null) return null
+        val host = uri.host ?: return null
         if (host.isEmpty()) return null
-        return "$scheme://$host"
+        if (uri.path.isNotEmpty() && uri.path != "/") return null
+        if (uri.query != null || uri.fragment != null) return null
+        val port = if (uri.port >= 0) ":${uri.port}" else ""
+        return "$scheme://$host$port"
     }
 
     /** The one-time code the administrator types into the phone. */
-    fun isValidPairingCode(code: String): Boolean =
-        code.trim().length == 6 && code.trim().all { it.isDigit() }
+    fun isValidPairingCode(code: String): Boolean {
+        val trimmed = code.trim()
+        return trimmed.length == 6 && trimmed.all { it in '0'..'9' }
+    }
 
     /** The device's own secret: 128 bits, hex. */
     fun newDeviceSecret(): String = randomHex(16)
@@ -624,7 +674,7 @@ object FleetConfig {
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `./gradlew testDebugUnitTest --tests '*FleetConfigTest*' --no-daemon`
-Expected: BUILD SUCCESSFUL, 6 тестов зелёные.
+Expected: BUILD SUCCESSFUL, 11 тестов зелёные.
 
 - [ ] **Step 5: Закоммитить**
 
