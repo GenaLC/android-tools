@@ -1140,6 +1140,17 @@ git commit -m "feat(fleet): раздел настроек панели и при
 
 Тест поднимает локальный HTTP-сервер и проверяет пути, заголовок авторизации и разбор ответа. Образец ниже написан на `com.sun.net.httpserver.HttpServer` — в этом проекте он **не компилируется**: модуль JDK `jdk.httpserver` отсутствует в compile classpath unit-тестов AGP (там `android.jar`), и файл с таким импортом не даёт запуститься ни одному тесту модуля. Поэтому исполнитель пишет тот же тест на минимальном сервере из `java.net.ServerSocket` (он есть в `android.jar`, новых зависимостей не требуется), сохраняя без изменений имена четырёх тестов, клиент `FleetClient("http://127.0.0.1:<порт>", "gw-test", "secret-value")` и все утверждения образца.
 
+**Правка раунда 1 (ревью).** К четырём тестам образца добавляются два теста на `pair`,
+который в образце не покрыт вовсе:
+
+5. `a pairing answer fills in the device id` — сервер отвечает `200` с телом
+   `{"device_id":"gw-1"}`; `client().pair("123456", "Bandit-1001", "Pixel 4a", "13", "1.4.29")`
+   возвращает `"gw-1"`, а следующий за ним `hello(...)` уходит с `"device_id":"gw-1"`
+   в теле.
+6. `a refused pairing carries the panel's reason` — сервер отвечает `400` с телом
+   `{"detail":"bad or expired code"}`; `pair(...)` бросает `IllegalStateException`,
+   в сообщении которого есть `bad or expired code`.
+
 ```kotlin
 package com.callagent.gateway.fleet
 
@@ -1222,6 +1233,27 @@ Run: `./gradlew testDebugUnitTest --tests '*FleetClientTest*' --no-daemon`
 Expected: FAILED — `Unresolved reference: FleetClient`.
 
 - [ ] **Step 3: Реализовать клиент**
+
+**Правка раунда 1 (ревью).** В блоке ниже исполнитель исправляет три дефекта,
+остальное оставляет без изменений:
+
+1. `pair()` обязан сообщать причину панели. Сейчас на статусе ≥ 400
+   `connection.inputStream` бросает исключение, `post()` уходит в `catch` и возвращает
+   `""`, тело ошибки не читается, и `pair` выбрасывает зашитый текст
+   «the panel did not assign a device». Нужно читать `connection.errorStream` и на не-2xx
+   выбрасывать `IllegalStateException` с причиной панели: полем `detail` (его отдаёт
+   FastAPI) или `error`, а если их нет — самим телом. Контракт
+   `postStatus`/`postResult`/`hello` не меняется: на не-2xx они по-прежнему возвращают
+   `false`, то есть тело ошибки не должно превращать отказ в успех.
+2. `deviceId` заполняется из ответа панели. Сейчас это `val` конструктора, `pair`
+   возвращает идентификатор и нигде его не сохраняет, а `hello` сериализует значение
+   конструктора — после привязки уходит `"device_id":""`. Нужно, чтобы `pair` сохранял
+   полученный идентификатор в клиенте.
+3. Флаг `authenticate` удаляется. Он объявлен и не читается (компилятор это помечает),
+   поэтому `/agent/pair` уходит с заголовком `Authorization`, хотя вызов передаёт
+   `authenticate = false`. Заголовок остаётся на всех запросах, включая привязку:
+   панель (Task 12) на `/agent/pair` его не проверяет — устройство опознаётся по секрету
+   из тела. Комментарий в `pair` должен говорить об этом прямо.
 
 ```kotlin
 package com.callagent.gateway.fleet
@@ -1353,7 +1385,7 @@ class FleetClient(
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `./gradlew testDebugUnitTest --tests '*FleetClientTest*' --no-daemon`
-Expected: BUILD SUCCESSFUL, 4 теста зелёные.
+Expected: BUILD SUCCESSFUL, 6 тестов зелёные.
 
 - [ ] **Step 5: Закоммитить**
 
