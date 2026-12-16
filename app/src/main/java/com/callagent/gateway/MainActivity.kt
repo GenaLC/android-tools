@@ -956,10 +956,17 @@ class MainActivity : AppCompatActivity() {
         if (pairingInFlight) {
             // A pairing is on its way.  The screen says so and the button
             // stays off, so a second tap cannot send a second request with
-            // the same one-time code.
+            // the same one-time code.  The switch is off as well: it would
+            // write over the pairing that is coming.
             btnPair.isEnabled = false
+            cbFleet.isEnabled = false
             fleetState.text = "Pairing…"
         } else {
+            // The pairing may have finished while this screen was away --
+            // the result went to another instance.  Both controls are
+            // switched on again, so the screen heals itself.
+            btnPair.isEnabled = true
+            cbFleet.isEnabled = true
             fleetState.text = if (fleet.paired) "Paired: ${fleet.deviceId}" else "Not paired"
         }
 
@@ -1001,23 +1008,36 @@ class MainActivity : AppCompatActivity() {
         val enabledAtStart = findViewById<CheckBox>(R.id.cbFleetEnabled).isChecked
         pairingInFlight = true
         findViewById<Button>(R.id.btnFleetPair).isEnabled = false
+        // The switch is locked while the pairing is on its way: a toggle
+        // would read the stored settings and write them back, and that
+        // write can land after the pairing wrote its own -- erasing it.
+        findViewById<CheckBox>(R.id.cbFleetEnabled).isEnabled = false
         findViewById<TextView>(R.id.tvFleetState).text = "Pairing…"
-        Thread({
-            try {
-                val secret = FleetConfig.newDeviceSecret()
-                val client = FleetClient(url, "", secret, SipTrustProvider.current(this))
-                val deviceId = client.pair(
-                    code, name, Build.MODEL, Build.VERSION.RELEASE, BuildConfig.VERSION_NAME
-                )
-                FleetSettings.save(this, url, deviceId, secret, name, enabled = enabledAtStart)
-                runOnUiThread { onPairingSucceeded(deviceId, enabledAtStart) }
-            } catch (e: Exception) {
-                // The panel's own reason travels in the message of the
-                // exception; the state line is left as it was, because
-                // nothing was paired.
-                runOnUiThread { onPairingFailed(e.message) }
-            }
-        }, "fleet-pair").apply { isDaemon = true; start() }
+        try {
+            Thread({
+                try {
+                    val secret = FleetConfig.newDeviceSecret()
+                    val client = FleetClient(url, "", secret, SipTrustProvider.current(this))
+                    val deviceId = client.pair(
+                        code, name, Build.MODEL, Build.VERSION.RELEASE, BuildConfig.VERSION_NAME
+                    )
+                    FleetSettings.save(this, url, deviceId, secret, name, enabled = enabledAtStart)
+                    runOnUiThread { onPairingSucceeded(deviceId, enabledAtStart) }
+                } catch (t: Throwable) {
+                    // Throwable, not Exception: an Error that escapes here
+                    // would leave the pairing marked as running for the life
+                    // of the process, and the device could not be paired
+                    // again without a restart.  The flag is NOT cleared in a
+                    // finally: that would clear it before the posted work
+                    // runs and open the door for a second request.
+                    runOnUiThread { onPairingFailed(t.message) }
+                }
+            }, "fleet-pair").apply { isDaemon = true; start() }
+        } catch (t: Throwable) {
+            // The thread did not even start.  The flag must not stay up, or
+            // the pairing is locked out until the process is restarted.
+            onPairingFailed(t.message)
+        }
     }
 
     /**
@@ -1032,6 +1052,7 @@ class MainActivity : AppCompatActivity() {
         pairingInFlight = false
         val screen = liveActivity ?: return
         screen.findViewById<Button>(R.id.btnFleetPair).isEnabled = true
+        screen.findViewById<CheckBox>(R.id.cbFleetEnabled).isEnabled = true
         screen.findViewById<CheckBox>(R.id.cbFleetEnabled).isChecked = enabled
         screen.findViewById<TextView>(R.id.tvFleetState).text = "Paired: $deviceId"
         // The code is one-time: it does not stay in the field.
@@ -1042,13 +1063,18 @@ class MainActivity : AppCompatActivity() {
     /**
      * The panel did not answer with a device: nothing was paired.
      *
-     * The state line keeps saying what it said -- the device is in the state
-     * it was in before the attempt.
+     * The state line is put back to what the device is, not to what the
+     * attempt was doing: a failed pairing must not leave the screen
+     * claiming that a pairing is on its way.
      */
     private fun onPairingFailed(message: String?) {
         pairingInFlight = false
         val screen = liveActivity ?: return
         screen.findViewById<Button>(R.id.btnFleetPair).isEnabled = true
+        screen.findViewById<CheckBox>(R.id.cbFleetEnabled).isEnabled = true
+        val fleet = FleetSettings.load(screen)
+        screen.findViewById<TextView>(R.id.tvFleetState).text =
+            if (fleet.paired) "Paired: ${fleet.deviceId}" else "Not paired"
         Toast.makeText(
             screen, message ?: "The panel did not answer", Toast.LENGTH_LONG
         ).show()
