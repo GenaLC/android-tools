@@ -31,14 +31,22 @@ import com.callagent.gateway.MainActivity
 import com.callagent.gateway.R
 import com.callagent.gateway.RootShell
 import com.callagent.gateway.bridge.CallOrchestrator
+import com.callagent.gateway.fleet.FleetAgent
+import com.callagent.gateway.fleet.FleetClient
+import com.callagent.gateway.fleet.FleetHost
+import com.callagent.gateway.fleet.FleetSettings
+import com.callagent.gateway.fleet.TelemetryCollector
 import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.net.StunClient
 import com.callagent.gateway.sip.SipClient
+import com.callagent.gateway.sip.SipTrustProvider
 import com.callagent.gateway.update.AppUpdater
 import com.callagent.gateway.ussd.UssdRequest
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -47,8 +55,11 @@ import kotlin.concurrent.thread
  *
  * Holds a WiFi lock and wake lock to prevent the device from
  * sleeping and dropping the SIP registration.
+ *
+ * It is also the [FleetHost]: the fleet agent holds no Context of its own
+ * and asks the gateway for everything it needs to know about the phone.
  */
-class GatewayService : Service() {
+class GatewayService : Service(), FleetHost {
 
     private var sipClient: SipClient? = null
     private var orchestrator: CallOrchestrator? = null
@@ -111,6 +122,16 @@ class GatewayService : Service() {
 
     /** Whether the agent is muted towards the caller. */
     @Volatile private var agentMuted = false
+
+    /**
+     * The fleet agent, when the panel connection is wanted.
+     *
+     * It has a thread of its own and shares nothing with the SIP client
+     * but this service's [FleetHost] face, so it can never take the
+     * gateway down with it.  Null when the panel is not configured, when
+     * the user does not want it, or when building it failed.
+     */
+    @Volatile private var fleetAgent: FleetAgent? = null
 
     // ── Network change detection ────────────────────────
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -334,6 +355,48 @@ class GatewayService : Service() {
             }
         }
         Log.i(TAG, "GatewayService created")
+        startFleetAgent()
+    }
+
+    /**
+     * Start the fleet agent, when the panel connection is wanted.
+     *
+     * Three things have to be true: the user asked for it, the panel has an
+     * address, and the device has the secret it was given.  Without any of
+     * them there is nothing to talk to, and an agent with no panel would
+     * only spin.
+     *
+     * The whole block is guarded, and the guard is on Throwable rather than
+     * on Exception: reading the imported certificate throws
+     * CertificateException on a broken PEM, and that is an Exception, but
+     * the point is that *nothing* here may keep the gateway from coming up.
+     * A failure leaves the agent null — the gateway runs without it.
+     */
+    private fun startFleetAgent() {
+        try {
+            val fleet = FleetSettings.load(this)
+            val wanted = fleet.enabled &&
+                fleet.serverUrl.isNotBlank() &&
+                fleet.deviceSecret.isNotBlank()
+            if (!wanted) return
+            // One client for the agent, and it is used only by the agent's
+            // own thread: the pairing in the activity builds its own.
+            fleetAgent = FleetAgent(
+                TelemetryCollector(this),
+                this,
+                FleetClient(
+                    fleet.serverUrl,
+                    fleet.deviceId,
+                    fleet.deviceSecret,
+                    SipTrustProvider.current(this)
+                )
+            )
+            fleetAgent?.start()
+            Log.i(TAG, "Fleet agent started")
+        } catch (e: Throwable) {
+            fleetAgent = null
+            Log.w(TAG, "Fleet agent not started: ${e.message}")
+        }
     }
 
     /**
@@ -1148,6 +1211,95 @@ class GatewayService : Service() {
         sendBroadcast(intent)
     }
 
+    // ── Fleet agent ──────────────────────────────────────
+
+    /**
+     * Whether the SIP leg is up, as the panel shows it.
+     *
+     * Read from the live field rather than from a copy: the panel asks
+     * every half-minute and the answer has to be the state as it is now.
+     */
+    override fun sipRegistered(): Boolean = sipClient?.registered == true
+
+    /** The bridge state, by name — "IDLE", "GSM_RINGING", "BRIDGED". */
+    override fun bridgeStateName(): String = orchestrator?.bridgeState?.name ?: "IDLE"
+
+    /** When the gateway came online, in millis since the epoch. */
+    override fun onlineSinceMs(): Long = onlineSince
+
+    /**
+     * The call log for the panel, newest first.
+     *
+     * Calls and messages live in one log, and a second list of messages
+     * would only be a second truth to keep in step with the first, so the
+     * panel gets the entries as they are — a message is a log entry with
+     * the type "SMS".
+     */
+    override fun journal(limit: Int): List<String> =
+        CallLogStore.getEntries(this).take(limit).map { journalJson(it) }
+
+    /** One log entry, as the panel reads it. */
+    private fun journalJson(entry: CallLogEntry): String =
+        org.json.JSONObject().apply {
+            put("direction", entry.direction)
+            put("number", entry.number)
+            put("timestamp", entry.timestamp)
+            put("duration", entry.durationSec)
+            put("type", entry.type)
+            put("text", entry.text)
+            put("status", entry.status)
+        }.toString()
+
+    /**
+     * Queue a message the panel asked for.
+     *
+     * It goes into the outbox like every other message and is handed to
+     * the modem by the same dispatch, so a message from the panel and a
+     * message from the SIP server take the same road.  The answer is the
+     * id, which names the message in the outbox and in the log.
+     *
+     * The line is the same one the service sends from: the default one.
+     */
+    override fun sendSms(to: String, text: String): String {
+        val subId = resolveSubscription(null, null)
+        val id = SmsStore.newId()
+        SmsOutbox.add(this, OutboundSms(id, to, text, subId))
+        dispatchOutbox()
+        return id
+    }
+
+    /**
+     * Run a USSD code and wait for what the operator says.
+     *
+     * The operator answers on the main thread, so the answer has to be
+     * waited for: the agent's own thread waits on a latch, ten seconds
+     * long.  A modem that stays silent must not hold the agent for ever,
+     * so the wait is bounded — the panel gets an empty answer rather than
+     * a hang, and the agent carries on.
+     *
+     * This is the panel's way in; the one above is the UI's, and they are
+     * different methods: the UI's broadcasts its answer, this one returns
+     * it to whoever asked.
+     */
+    override fun sendUssd(code: String): String {
+        val subId = resolveSubscription(null, null)
+        val latch = CountDownLatch(1)
+        var response = ""
+        var failure = ""
+        GsmCallManager.sendUssd(this, code, subId) { answer, problem ->
+            if (problem == null) response = answer ?: "" else failure = problem.describe()
+            latch.countDown()
+        }
+        try {
+            latch.await(USSD_TIMEOUT_SEC, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            // The agent is being stopped: say so and let it go.
+            Thread.currentThread().interrupt()
+            return ""
+        }
+        return if (failure.isEmpty()) response else failure
+    }
+
     /**
      * Re-broadcast the current state.
      *
@@ -1532,6 +1684,10 @@ class GatewayService : Service() {
     }
 
     override fun onDestroy() {
+        // The agent first: it is the one thing here that still holds a
+        // thread of its own, and it must be gone before the service is.
+        fleetAgent?.stop()
+        fleetAgent = null
         unregisterNetworkCallback()
         stopGateway()
         super.onDestroy()
@@ -1955,6 +2111,10 @@ class GatewayService : Service() {
         /** Longest plausible time to bring a SIP client up; past this the
          *  init flag is assumed stuck rather than genuinely in progress. */
         private const val INIT_STALE_MS = 90_000L
+
+        /** How long the fleet agent waits for the operator to answer a USSD
+         *  code.  A modem that stays silent must not hold the agent up. */
+        private const val USSD_TIMEOUT_SEC = 10L
 
         const val CHANNEL_ID = "gateway_channel"
         const val CHANNEL_ID_QUIET = "gateway_channel_quiet"
