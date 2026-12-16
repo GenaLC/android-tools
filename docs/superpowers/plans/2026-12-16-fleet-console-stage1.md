@@ -1,0 +1,3300 @@
+# Панель управления парком шлюзов — Этап 1: фундамент
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Агент телеметрии в приложении «Device Tools» плюс веб-панель на VPS: карточки всех линий, роли с гранулярными правами, вход через Telegram, журнал звонков, SMS, USSD для админа, журнал действий.
+
+**Architecture:** Телефон сам выходит на панель по HTTPS (никаких входящих соединений к телефону) и держит один канал: телеметрия уходит POST-ом, команды приходят long-poll-ом, поток аудио/кадров — отдельной длинной загрузкой. Панель — FastAPI + SQLite + Jinja/HTMX, SSE для живых обновлений. Права проверяются на сервере перед каждой командой.
+
+**Tech Stack:** Приложение — Kotlin, minSdk 24, compile/target 35, JDK 17, Gradle 8.9, AGP 8.7.3, JUnit 4, **без новых рантайм-зависимостей** (в test-скоупе — одна: `org.json`, см. Task 0). Панель — Python 3.12, FastAPI, uvicorn, sqlite3 (WAL), Jinja2, HTMX, itsdangerous, pytest + httpx.
+
+## Global Constraints
+
+- Спецификация: `docs/superpowers/specs/2026-12-16-fleet-console-design.md`. Расхождение с ней — повод остановиться и спросить, а не додумывать.
+- **Приложение: ни одной новой рантайм-зависимости.** Ни OkHttp, ни WebSocket-клиента, ни библиотеки µ-law. Только то, что уже есть в проекте: `HttpsURLConnection` (как в `update/UpdateChecker.kt`), `SipTrust`/`SipTrustProvider` (свой CA), `PcmuCodec` (µ-law). Единственное исключение — `testImplementation("org.json:json:…")`: это test-скоуп, в APK она не попадает (см. Task 0).
+- **Агент не имеет права сломать шлюз.** Отдельный поток, свои таймауты, никаких общих блокировок с аудиопутём и SIP-клиентом. Агент не стартует, пока не задан адрес сервера. Исключение внутри агента не должно рвать SIP-регистрацию — это проверяется тестом.
+- TDD: сначала падающий тест, потом реализация. Тест обязан падать по нужной причине (см. ожидаемый вывод в шаге).
+- Коммиты в приложении подписываются `GenaLC <genadiyromanov02@gmail.com>`. Имя пользователя не появляется в коммитах, метаданных и артефактах.
+- Приложение — English UI (как сейчас). Панель — **русский UI**: её пользователи администратор и агенты.
+- Панель: секреты только в `.env` на VPS, никогда в репозитории. Репозиторий панели — отдельный: `GenaLC/fleet-console`.
+- Панель не трогает FreePBX и диалпланы: всё, что она делает с линией, идёт через агента в приложении.
+- Пути: приложение — `~/Desktop/Minimax/gsm2sip` (ветка `feature/cubot-gsm-gateway`); панель — `~/Desktop/Minimax/fleet-console`.
+
+### Что проверено заранее
+
+План прошёл самопроверку — эти дефекты найдены и исправлены **до** начала работы:
+
+| Что | Как проверено |
+|---|---|
+| `org.json` в unit-тестах — заглушка из `android.jar` | пробный тест `JsonProbeTest`: без зависимости падает с `AssertionError`, с `testImplementation("org.json:json:20231013")` — зелёный (Task 0) |
+| `FleetAgent` без `Context` (через `TelemetrySource`) | агент тестируется на JVM: фейковые `TelemetrySource` и `FleetHost` (Task 8) |
+| `JSONObject.quote` вместо самописных «кавычек» | `JSONObject.quote` — статический метод `org.json`, доступен с API 1 (Task 8) |
+| два `companion object` в одном классе — не компилируется | объединены в один (Task 8) |
+| `running` был производным от живого потока — тест не мог стать зелёным | `running` — флаг `started` (Task 8) |
+| `app/main.py` не поднимался: нет `Path`, роутеры и папки `static` ещё нет | `create_app` без роутеров, `app/static/.gitkeep`, `--factory` при запуске (Task 9) |
+| `conftest.py` импортировал `app.auth` до его появления — ломал все тесты | импорт `serializer` перенесён внутрь функции (Task 9) |
+| `link_identity` делал `UPDATE` по несуществующей строке | заменён на `INSERT ... ON CONFLICT DO UPDATE` (Task 10) |
+| `make_client(tmp_path, monkeypatch)` вызывался без `monkeypatch` | подпись приведена в соответствие (Task 12) |
+| `args` приходили объектом, а читались строкой | `obj.optJSONObject("args")` (Task 8) |
+
+---
+
+### Task 0: Настоящий JSON в unit-тестах
+
+**Files:**
+- Modify: `app/build.gradle.kts`
+- Test: `app/src/test/java/com/callagent/gateway/fleet/JsonProbeTest.kt`
+
+**Зачем:**
+`org.json` из `android.jar` — заглушка. В JVM-тестах (`unitTests.isReturnDefaultValues = true`)
+`JSONObject.put()` возвращает `null`, и любой тест, который строит или разбирает JSON,
+падает. Задачи 2, 4 и 8 проверяют JSON в тестах, поэтому сначала нужен настоящий
+`org.json` в test-скоупе.
+
+**Что это не ломает:** зависимость объявлена как `testImplementation` — в рантайм-классpath
+приложения она не входит и в APK не попадает. В самом приложении `org.json` остаётся
+системным, как сейчас (`CallLogStore`, `SmsStore`, `UpdateChecker`).
+
+- [ ] **Step 1: Добавить зависимость**
+
+В `app/build.gradle.kts`, в блок `dependencies`:
+
+```kotlin
+    testImplementation("org.json:json:20231013")
+```
+
+- [ ] **Step 2: Проверить пробным тестом**
+
+`app/src/test/java/com/callagent/gateway/fleet/JsonProbeTest.kt`:
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class JsonProbeTest {
+
+    @Test
+    fun `org json works in unit tests`() {
+        val obj = JSONObject()
+        obj.put("v", "hello \"world\"")
+        assertEquals("{\"v\":\"hello \\\"world\\\"\"}", obj.toString())
+    }
+}
+```
+
+Run: `./gradlew testDebugUnitTest --tests '*JsonProbeTest*' --no-daemon`
+Expected: BUILD SUCCESSFUL — 1 тест зелёный.
+
+**Проверено заранее на этой машине:** без зависимости тот же тест падает
+(`java.lang.AssertionError` в `JsonProbeTest.kt:13`), с зависимостью — зелёный.
+
+- [ ] **Step 3: Закоммитить**
+
+```bash
+git add app/build.gradle.kts app/src/test/java/com/callagent/gateway/fleet/JsonProbeTest.kt
+git commit -m "test(fleet): настоящий org.json в unit-тестах"
+```
+
+---
+
+### Task 1: Протокол потока в приложении
+
+**Files:**
+- Create: `app/src/main/java/com/callagent/gateway/fleet/FleetProtocol.kt`
+- Test: `app/src/test/java/com/callagent/gateway/fleet/FleetProtocolTest.kt`
+
+**Interfaces:**
+- Produces: `FleetProtocol.encodeChunk(type: Int, payload: ByteArray): ByteArray`, `FleetProtocol.decodeChunks(buffer: ByteArray): List<FleetProtocol.Chunk>`, `FleetProtocol.Chunk(type: Int, payload: ByteArray)`, константы `CHUNK_AUDIO = 1`, `CHUNK_FRAME = 2`, `MAX_PAYLOAD = 1 shl 20`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+`app/src/test/java/com/callagent/gateway/fleet/FleetProtocolTest.kt`:
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FleetProtocolTest {
+
+    @Test
+    fun `a chunk round-trips through the wire format`() {
+        val payload = byteArrayOf(1, 2, 3, 4, 5)
+        val encoded = FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, payload)
+        val chunks = FleetProtocol.decodeChunks(encoded)
+        assertEquals(1, chunks.size)
+        assertEquals(FleetProtocol.CHUNK_AUDIO, chunks[0].type)
+        assertArrayEquals(payload, chunks[0].payload)
+    }
+
+    @Test
+    fun `several chunks in one buffer are all decoded`() {
+        val buffer = FleetProtocol.encodeChunk(FleetProtocol.CHUNK_FRAME, byteArrayOf(9)) +
+            FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, byteArrayOf(8, 7))
+        val chunks = FleetProtocol.decodeChunks(buffer)
+        assertEquals(2, chunks.size)
+        assertEquals(FleetProtocol.CHUNK_FRAME, chunks[0].type)
+        assertEquals(FleetProtocol.CHUNK_AUDIO, chunks[1].type)
+    }
+
+    @Test
+    fun `an incomplete chunk is not decoded`() {
+        val full = FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, ByteArray(10) { 1 })
+        val chunks = FleetProtocol.decodeChunks(full.copyOf(full.size - 3))
+        assertTrue(chunks.isEmpty())
+    }
+
+    @Test
+    fun `a payload longer than the limit is refused`() {
+        val tooBig = ByteArray(FleetProtocol.MAX_PAYLOAD + 1)
+        assertTrue(FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, tooBig).isEmpty())
+    }
+}
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetProtocolTest*' --no-daemon`
+Expected: FAILED — компиляция, `Unresolved reference: FleetProtocol`.
+
+- [ ] **Step 3: Реализовать формат**
+
+`app/src/main/java/com/callagent/gateway/fleet/FleetProtocol.kt`:
+
+```kotlin
+package com.callagent.gateway.fleet
+
+/**
+ * The binary framing of the stream channel.
+ *
+ * A chunk is one byte of type, four bytes of length (big-endian) and the
+ * payload.  The same framing carries the audio frames and the screen
+ * captures, so a reader never has to know which is which beyond the type.
+ */
+object FleetProtocol {
+
+    /** Audio: µ-law, 8 kHz, mono, 20 ms per chunk. */
+    const val CHUNK_AUDIO = 1
+
+    /** A screen capture: JPEG. */
+    const val CHUNK_FRAME = 2
+
+    /** Nothing bigger than a JPEG frame may be declared. */
+    const val MAX_PAYLOAD = 1 shl 20
+
+    data class Chunk(val type: Int, val payload: ByteArray)
+
+    /**
+     * Frame one payload.  An empty array means the payload did not fit, which
+     * is a programming error rather than a network condition: the caller must
+     * not put more than [MAX_PAYLOAD] into a chunk.
+     */
+    fun encodeChunk(type: Int, payload: ByteArray): ByteArray {
+        if (payload.size > MAX_PAYLOAD) return ByteArray(0)
+        val out = ByteArray(5 + payload.size)
+        out[0] = type.toByte()
+        out[1] = (payload.size ushr 24).toByte()
+        out[2] = (payload.size ushr 16).toByte()
+        out[3] = (payload.size ushr 8).toByte()
+        out[4] = payload.size.toByte()
+        System.arraycopy(payload, 0, out, 5, payload.size)
+        return out
+    }
+
+    /**
+     * Decode every complete chunk in the buffer.  A trailing partial chunk is
+     * left for the next read — a stream has no message boundaries.
+     */
+    fun decodeChunks(buffer: ByteArray): List<Chunk> {
+        val out = mutableListOf<Chunk>()
+        var offset = 0
+        while (buffer.size - offset >= 5) {
+            val type = buffer[offset].toInt() and 0xFF
+            val length = ((buffer[offset + 1].toInt() and 0xFF) shl 24) or
+                ((buffer[offset + 2].toInt() and 0xFF) shl 16) or
+                ((buffer[offset + 3].toInt() and 0xFF) shl 8) or
+                (buffer[offset + 4].toInt() and 0xFF)
+            if (length < 0 || length > MAX_PAYLOAD) break
+            if (buffer.size - offset - 5 < length) break
+            out += Chunk(type, buffer.copyOfRange(offset + 5, offset + 5 + length))
+            offset += 5 + length
+        }
+        return out
+    }
+}
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetProtocolTest*' --no-daemon`
+Expected: BUILD SUCCESSFUL, 4 теста зелёные.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+git add app/src/main/java/com/callagent/gateway/fleet/FleetProtocol.kt \
+        app/src/test/java/com/callagent/gateway/fleet/FleetProtocolTest.kt
+git commit -m "feat(fleet): формат кадров потока удалённого доступа"
+```
+
+---
+
+### Task 2: Модель телеметрии и шкала сигнала
+
+**Files:**
+- Create: `app/src/main/java/com/callagent/gateway/fleet/FleetStatus.kt`
+- Test: `app/src/test/java/com/callagent/gateway/fleet/FleetStatusTest.kt`
+
+**Interfaces:**
+- Produces: `SimStatus(slot, subscriptionId, carrierName, number, networkType, dbm, hasService)`, `FleetStatus(deviceId, deviceName, model, androidRelease, appVersion, batteryPercent, charging, sims, sipRegistered, bridgeState, onlineSinceMs, collectedAtMs)`, `FleetStatusJson.toJson(status): String`, `FleetStatusJson.signalLabel(dbm: Int?): String`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FleetStatusTest {
+
+    @Test
+    fun `no reading means no network`() {
+        assertEquals("нет сети", FleetStatusJson.signalLabel(null))
+    }
+
+    @Test
+    fun `signal strength is reported in words`() {
+        assertEquals("слабо", FleetStatusJson.signalLabel(-110))
+        assertEquals("средне", FleetStatusJson.signalLabel(-95))
+        assertEquals("хорошо", FleetStatusJson.signalLabel(-70))
+    }
+
+    @Test
+    fun `the boundaries belong to the stronger side`() {
+        assertEquals("средне", FleetStatusJson.signalLabel(-100))
+        assertEquals("средне", FleetStatusJson.signalLabel(-86))
+        assertEquals("хорошо", FleetStatusJson.signalLabel(-85))
+    }
+
+    @Test
+    fun `status carries every sim of the device`() {
+        val status = FleetStatus(
+            deviceId = "gw-abc", deviceName = "Bandit-1001", model = "Pixel 4a",
+            androidRelease = "13", appVersion = "1.4.29", batteryPercent = 63,
+            charging = false,
+            sims = listOf(
+                SimStatus(0, 3, "Beeline", "+79001234567", "LTE", -91, true),
+                SimStatus(1, 4, "MTS", "", "нет сети", null, false)
+            ),
+            sipRegistered = true, bridgeState = "IDLE", onlineSinceMs = 1_700_000_000_000,
+            collectedAtMs = 1_700_000_030_000
+        )
+        val json = FleetStatusJson.toJson(status)
+        assertTrue(json.contains("\"carrier\":\"Beeline\""))
+        assertTrue(json.contains("\"label\":\"средне\""))
+        assertTrue(json.contains("\"label\":\"нет сети\""))
+        assertTrue(json.contains("\"battery\":63"))
+        assertTrue(json.contains("\"sip_registered\":true"))
+    }
+}
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetStatusTest*' --no-daemon`
+Expected: FAILED — `Unresolved reference: FleetStatusJson`.
+
+- [ ] **Step 3: Реализовать модель**
+
+`app/src/main/java/com/callagent/gateway/fleet/FleetStatus.kt`:
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** What one SIM card of the device is doing right now. */
+data class SimStatus(
+    val slot: Int,
+    val subscriptionId: Int,
+    val carrierName: String,
+    val number: String,
+    val networkType: String,
+    val dbm: Int?,
+    val hasService: Boolean
+)
+
+/** Everything the panel shows on a device card. */
+data class FleetStatus(
+    val deviceId: String,
+    val deviceName: String,
+    val model: String,
+    val androidRelease: String,
+    val appVersion: String,
+    val batteryPercent: Int,
+    val charging: Boolean,
+    val sims: List<SimStatus>,
+    val sipRegistered: Boolean,
+    val bridgeState: String,
+    val onlineSinceMs: Long,
+    val collectedAtMs: Long
+)
+
+/** The status as the panel reads it. */
+object FleetStatusJson {
+
+    /** Below this the signal is not usable for a call. */
+    private const val WEAK_DBM = -100
+
+    /** From here up the signal is good. */
+    private const val GOOD_DBM = -85
+
+    /** The word the card shows instead of a number. */
+    fun signalLabel(dbm: Int?): String = when {
+        dbm == null -> "нет сети"
+        dbm < WEAK_DBM -> "слабо"
+        dbm < GOOD_DBM -> "средне"
+        else -> "хорошо"
+    }
+
+    fun toJson(s: FleetStatus): String {
+        val sims = JSONArray()
+        for (sim in s.sims) {
+            sims.put(JSONObject().apply {
+                put("slot", sim.slot)
+                put("subscription_id", sim.subscriptionId)
+                put("carrier", sim.carrierName)
+                put("number", sim.number)
+                put("network_type", sim.networkType)
+                if (sim.dbm != null) put("dbm", sim.dbm) else put("dbm", JSONObject.NULL)
+                put("label", signalLabel(sim.dbm))
+                put("has_service", sim.hasService)
+            })
+        }
+        return JSONObject().apply {
+            put("device_id", s.deviceId)
+            put("device_name", s.deviceName)
+            put("model", s.model)
+            put("android", s.androidRelease)
+            put("app_version", s.appVersion)
+            put("battery", s.batteryPercent)
+            put("charging", s.charging)
+            put("sims", sims)
+            put("sip_registered", s.sipRegistered)
+            put("bridge_state", s.bridgeState)
+            put("online_since", s.onlineSinceMs)
+            put("collected_at", s.collectedAtMs)
+        }.toString()
+    }
+}
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetStatusTest*' --no-daemon`
+Expected: BUILD SUCCESSFUL, 4 теста зелёные.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+git add app/src/main/java/com/callagent/gateway/fleet/FleetStatus.kt \
+        app/src/test/java/com/callagent/gateway/fleet/FleetStatusTest.kt
+git commit -m "feat(fleet): телеметрия линии и шкала уровня сигнала"
+```
+
+---
+
+### Task 3: Конфигурация агента: адрес, код привязки, секрет
+
+**Files:**
+- Create: `app/src/main/java/com/callagent/gateway/fleet/FleetConfig.kt`
+- Test: `app/src/test/java/com/callagent/gateway/fleet/FleetConfigTest.kt`
+
+**Interfaces:**
+- Produces: `FleetConfig.normalizeServerUrl(raw: String): String?`, `FleetConfig.isValidPairingCode(code: String): Boolean`, `FleetConfig.newDeviceSecret(): String`.
+
+Идентификатор линии (`device_id`) назначает **панель**: админ создаёт линию, панель
+заводит для неё строку и выдаёт одноразовый код. Телефон по коду получает от панели
+готовый `device_id` и сохраняет его. Телефон генерирует только **секрет** — он уходит
+на панель один раз и хранится там в виде sha256.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FleetConfigTest {
+
+    @Test
+    fun `a bare host becomes an https address`() {
+        assertEquals("https://fleet.example.com", FleetConfig.normalizeServerUrl("fleet.example.com"))
+    }
+
+    @Test
+    fun `a trailing slash is dropped`() {
+        assertEquals("https://fleet.example.com", FleetConfig.normalizeServerUrl("https://fleet.example.com/"))
+    }
+
+    @Test
+    fun `an http address is kept as it is`() {
+        assertEquals("http://10.0.0.5:8080", FleetConfig.normalizeServerUrl(" http://10.0.0.5:8080 "))
+    }
+
+    @Test
+    fun `nothing is not an address`() {
+        assertNull(FleetConfig.normalizeServerUrl(""))
+        assertNull(FleetConfig.normalizeServerUrl("   "))
+        assertNull(FleetConfig.normalizeServerUrl("ftp://host"))
+    }
+
+    @Test
+    fun `a pairing code is six digits`() {
+        assertTrue(FleetConfig.isValidPairingCode("123456"))
+        assertFalse(FleetConfig.isValidPairingCode("12345"))
+        assertFalse(FleetConfig.isValidPairingCode("1234567"))
+        assertFalse(FleetConfig.isValidPairingCode("12345a"))
+    }
+
+    @Test
+    fun `the device secret is random and long enough`() {
+        val secret = FleetConfig.newDeviceSecret()
+        assertEquals(32, secret.length)
+        assertTrue(secret.all { it in "0123456789abcdef" })
+        assertFalse(secret == FleetConfig.newDeviceSecret())
+    }
+}
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetConfigTest*' --no-daemon`
+Expected: FAILED — `Unresolved reference: FleetConfig`.
+
+- [ ] **Step 3: Реализовать**
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import java.security.SecureRandom
+
+/**
+ * How the device reaches the panel, and how the panel knows it is talking to
+ * the device it thinks it is.
+ *
+ * The secret is generated here and never leaves the phone except over TLS:
+ * the panel stores only its hash.
+ */
+object FleetConfig {
+
+    private val random = SecureRandom()
+
+    /**
+     * The panel's address.  A bare host means https — the panel is only ever
+     * reachable over TLS, because the secret crosses this link.
+     */
+    fun normalizeServerUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val withScheme = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+        val scheme = withScheme.substringBefore("://").lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        val host = withScheme.substringAfter("://").trim('/')
+        if (host.isEmpty()) return null
+        return "$scheme://$host"
+    }
+
+    /** The one-time code the administrator types into the phone. */
+    fun isValidPairingCode(code: String): Boolean =
+        code.trim().length == 6 && code.trim().all { it.isDigit() }
+
+    /** The device's own secret: 128 bits, hex. */
+    fun newDeviceSecret(): String = randomHex(16)
+
+    private fun randomHex(bytes: Int): String {
+        val out = ByteArray(bytes)
+        random.nextBytes(out)
+        return out.joinToString("") { "%02x".format(it) }
+    }
+}
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetConfigTest*' --no-daemon`
+Expected: BUILD SUCCESSFUL, 6 тестов зелёные.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+git add app/src/main/java/com/callagent/gateway/fleet/FleetConfig.kt \
+        app/src/test/java/com/callagent/gateway/fleet/FleetConfigTest.kt
+git commit -m "feat(fleet): адрес панели, код привязки и секрет устройства"
+```
+
+---
+
+### Task 4: Разбор команд панели
+
+**Files:**
+- Create: `app/src/main/java/com/callagent/gateway/fleet/CommandRouter.kt`
+- Test: `app/src/test/java/com/callagent/gateway/fleet/CommandRouterTest.kt`
+
+**Interfaces:**
+- Produces: sealed class `FleetCommand` with `SendSms(to, text)`, `Ussd(code)`, `Journal(limit)`, `SmsHistory(limit)`, `CaptureFrame(width)`, `Tap(x, y)`, `Swipe(x1, y1, x2, y2, durationMs)`, `Key(code)`, `Text(text)`, `ListenStart`, `ListenStop`; sealed class `Parsed` with `Ok(command)` and `Err(reason)`; `CommandRouter.parse(name: String, argsJson: String): Parsed`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CommandRouterTest {
+
+    @Test
+    fun `an sms command is read`() {
+        val parsed = CommandRouter.parse("send_sms", """{"to":"+79001234567","text":"привет"}""")
+        assertTrue(parsed is Parsed.Ok)
+        val cmd = (parsed as Parsed.Ok).command
+        assertEquals(FleetCommand.SendSms("+79001234567", "привет"), cmd)
+    }
+
+    @Test
+    fun `a ussd command needs a code`() {
+        val parsed = CommandRouter.parse("ussd", """{"code":"*100#"}""")
+        assertEquals(FleetCommand.Ussd("*100#"), (parsed as Parsed.Ok).command)
+        assertTrue(CommandRouter.parse("ussd", "{}") is Parsed.Err)
+    }
+
+    @Test
+    fun `an unknown command is refused with a reason`() {
+        val parsed = CommandRouter.parse("reboot", "{}")
+        assertTrue(parsed is Parsed.Err)
+        assertTrue((parsed as Parsed.Err).reason.isNotEmpty())
+    }
+
+    @Test
+    fun `malformed arguments are refused`() {
+        assertTrue(CommandRouter.parse("send_sms", "not json") is Parsed.Err)
+        assertTrue(CommandRouter.parse("tap", """{"x":"a","y":2}""") is Parsed.Err)
+    }
+
+    @Test
+    fun `a tap outside the screen is refused`() {
+        assertTrue(CommandRouter.parse("tap", """{"x":-1,"y":2}""") is Parsed.Err)
+    }
+
+    @Test
+    fun `the listening commands take no arguments`() {
+        assertEquals(FleetCommand.ListenStart, (CommandRouter.parse("listen_start", "{}") as Parsed.Ok).command)
+        assertEquals(FleetCommand.ListenStop, (CommandRouter.parse("listen_stop", "{}") as Parsed.Ok).command)
+    }
+}
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `./gradlew testDebugUnitTest --tests '*CommandRouterTest*' --no-daemon`
+Expected: FAILED — `Unresolved reference: CommandRouter`.
+
+- [ ] **Step 3: Реализовать**
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import org.json.JSONObject
+
+/** A command the panel asked the device to carry out. */
+sealed class FleetCommand {
+    data class SendSms(val to: String, val text: String) : FleetCommand()
+    data class Ussd(val code: String) : FleetCommand()
+    data class Journal(val limit: Int) : FleetCommand()
+    data class SmsHistory(val limit: Int) : FleetCommand()
+    data class CaptureFrame(val width: Int) : FleetCommand()
+    data class Tap(val x: Int, val y: Int) : FleetCommand()
+    data class Swipe(val x1: Int, val y1: Int, val x2: Int, val y2: Int, val durationMs: Int) : FleetCommand()
+    data class Key(val code: Int) : FleetCommand()
+    data class Text(val text: String) : FleetCommand()
+    data object ListenStart : FleetCommand()
+    data object ListenStop : FleetCommand()
+}
+
+/** The result of reading a command: either a command or a reason. */
+sealed class Parsed {
+    data class Ok(val command: FleetCommand) : Parsed()
+    data class Err(val reason: String) : Parsed()
+}
+
+/**
+ * Turns the panel's command into something the device can carry out.
+ *
+ * Everything is checked here, before the command reaches anything that
+ * touches the radio: a panel that asks for a tap outside the screen gets an
+ * error, not a stray event.
+ */
+object CommandRouter {
+
+    /** How many entries the panel may ask for at once. */
+    const val MAX_LIMIT = 500
+
+    fun parse(name: String, argsJson: String): Parsed {
+        val args = try {
+            JSONObject(argsJson.ifBlank { "{}" })
+        } catch (e: Exception) {
+            return Parsed.Err("arguments are not JSON: ${e.message}")
+        }
+        return when (name) {
+            "send_sms" -> {
+                val to = args.optString("to").trim()
+                val text = args.optString("text")
+                if (to.isEmpty()) Parsed.Err("no recipient") else Parsed.Ok(FleetCommand.SendSms(to, text))
+            }
+            "ussd" -> {
+                val code = args.optString("code").trim()
+                if (code.isEmpty()) Parsed.Err("no code") else Parsed.Ok(FleetCommand.Ussd(code))
+            }
+            "journal" -> Parsed.Ok(FleetCommand.Journal(limit(args)))
+            "sms_history" -> Parsed.Ok(FleetCommand.SmsHistory(limit(args)))
+            "capture_frame" -> {
+                val width = args.optInt("width", 480)
+                if (width !in 240..1080) Parsed.Err("width out of range")
+                else Parsed.Ok(FleetCommand.CaptureFrame(width))
+            }
+            "tap" -> {
+                val x = args.optInt("x", -1)
+                val y = args.optInt("y", -1)
+                if (x < 0 || y < 0) Parsed.Err("tap outside the screen")
+                else Parsed.Ok(FleetCommand.Tap(x, y))
+            }
+            "swipe" -> {
+                val x1 = args.optInt("x1", -1); val y1 = args.optInt("y1", -1)
+                val x2 = args.optInt("x2", -1); val y2 = args.optInt("y2", -1)
+                if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) Parsed.Err("swipe outside the screen")
+                else Parsed.Ok(FleetCommand.Swipe(x1, y1, x2, y2, args.optInt("duration_ms", 300)))
+            }
+            "key" -> {
+                val code = args.optInt("code", -1)
+                if (code < 0) Parsed.Err("no key code") else Parsed.Ok(FleetCommand.Key(code))
+            }
+            "text" -> {
+                val text = args.optString("text")
+                if (text.isEmpty()) Parsed.Err("no text") else Parsed.Ok(FleetCommand.Text(text))
+            }
+            "listen_start" -> Parsed.Ok(FleetCommand.ListenStart)
+            "listen_stop" -> Parsed.Ok(FleetCommand.ListenStop)
+            else -> Parsed.Err("unknown command '$name'")
+        }
+    }
+
+    private fun limit(args: JSONObject): Int =
+        args.optInt("limit", 100).coerceIn(1, MAX_LIMIT)
+}
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `./gradlew testDebugUnitTest --tests '*CommandRouterTest*' --no-daemon`
+Expected: BUILD SUCCESSFUL, 6 тестов зелёные.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+git add app/src/main/java/com/callagent/gateway/fleet/CommandRouter.kt \
+        app/src/test/java/com/callagent/gateway/fleet/CommandRouterTest.kt
+git commit -m "feat(fleet): разбор команд панели"
+```
+
+---
+
+### Task 5: Раздел «Fleet» в настройках приложения
+
+**Files:**
+- Create: `app/src/main/java/com/callagent/gateway/fleet/FleetSettings.kt`
+- Modify: `app/src/main/res/layout/activity_main.xml` (добавить секцию Fleet)
+- Modify: `app/src/main/java/com/callagent/gateway/MainActivity.kt` (поле, кнопка «Сопрячь», чекбокс, строка состояния)
+
+**Interfaces:**
+- Consumes: `FleetConfig.normalizeServerUrl`, `FleetConfig.isValidPairingCode`.
+- Produces: `FleetSettings` — хранилище в `SharedPreferences("fleet")`: `serverUrl`, `deviceId`, `deviceSecret`, `deviceName`, `enabled`. Методы: `load(context)`, `save(context, ...)`, `clearSecret(context)`. Плюс `FleetSettings.PREFS = "fleet"`, ключи `server_url`, `device_id`, `device_secret`, `device_name`, `enabled`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+Тест на чистую часть — нормализацию адреса уже покрыта в Task 3; здесь тест на то, что пара «адрес + код» принимается, а «адрес без https» — нет. Файл `app/src/test/java/com/callagent/gateway/fleet/FleetSettingsTest.kt`:
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FleetSettingsTest {
+
+    @Test
+    fun `a panel is usable when it has an address and a pairing code`() {
+        assertTrue(FleetSettings.isReady("https://fleet.example.com", "123456"))
+    }
+
+    @Test
+    fun `without an address there is nothing to talk to`() {
+        assertFalse(FleetSettings.isReady("", "123456"))
+        assertFalse(FleetSettings.isReady("not a url", "123456"))
+    }
+
+    @Test
+    fun `a wrong pairing code is not usable`() {
+        assertFalse(FleetSettings.isReady("https://fleet.example.com", "12345"))
+    }
+}
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetSettingsTest*' --no-daemon`
+Expected: FAILED — `Unresolved reference: FleetSettings`.
+
+- [ ] **Step 3: Реализовать хранилище**
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import android.content.Context
+
+/**
+ * Where the device keeps what it needs to talk to the panel.
+ *
+ * The secret lives here and nowhere else.  Losing it means pairing the device
+ * again, which is the point: the panel can revoke a device by refusing it.
+ */
+class FleetSettings(
+    val serverUrl: String,
+    val deviceId: String,
+    val deviceSecret: String,
+    val deviceName: String,
+    val enabled: Boolean
+) {
+    val paired: Boolean get() = deviceId.isNotEmpty() && deviceSecret.isNotEmpty()
+
+    companion object {
+        const val PREFS = "fleet"
+        private const val KEY_URL = "server_url"
+        private const val KEY_ID = "device_id"
+        private const val KEY_SECRET = "device_secret"
+        private const val KEY_NAME = "device_name"
+        private const val KEY_ENABLED = "enabled"
+
+        /** Both an address and a well-formed code are needed to pair. */
+        fun isReady(serverUrl: String, pairingCode: String): Boolean =
+            FleetConfig.normalizeServerUrl(serverUrl) != null &&
+                FleetConfig.isValidPairingCode(pairingCode)
+
+        fun load(context: Context): FleetSettings {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            return FleetSettings(
+                serverUrl = prefs.getString(KEY_URL, "").orEmpty(),
+                deviceId = prefs.getString(KEY_ID, "").orEmpty(),
+                deviceSecret = prefs.getString(KEY_SECRET, "").orEmpty(),
+                deviceName = prefs.getString(KEY_NAME, "").orEmpty(),
+                enabled = prefs.getBoolean(KEY_ENABLED, false)
+            )
+        }
+
+        fun save(
+            context: Context,
+            serverUrl: String,
+            deviceId: String,
+            deviceSecret: String,
+            deviceName: String,
+            enabled: Boolean
+        ) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_URL, serverUrl)
+                .putString(KEY_ID, deviceId)
+                .putString(KEY_SECRET, deviceSecret)
+                .putString(KEY_NAME, deviceName)
+                .putBoolean(KEY_ENABLED, enabled)
+                .apply()
+        }
+
+        /** Forget the secret: the device has to be paired again. */
+        fun clearSecret(context: Context) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .remove(KEY_SECRET)
+                .apply()
+        }
+    }
+}
+```
+
+- [ ] **Step 4: Разметка и экран**
+
+В `activity_main.xml` добавить после блока Own number:
+
+```xml
+<TextView style="@style/CfgLabel" android:text="Fleet panel" />
+<EditText android:id="@+id/etFleetUrl" style="@style/CfgField"
+    android:hint="fleet.example.com" android:inputType="textUri"
+    android:importantForAutofill="no" />
+<EditText android:id="@+id/etFleetName" style="@style/CfgField"
+    android:hint="Device name, e.g. Bandit-1001" android:inputType="text"
+    android:importantForAutofill="no" />
+<EditText android:id="@+id/etFleetPairCode" style="@style/CfgField"
+    android:hint="Pairing code from the panel" android:inputType="number"
+    android:importantForAutofill="no" />
+<LinearLayout style="@style/CfgRow">
+    <Button android:id="@+id/btnFleetPair" android:text="Pair with the panel" />
+    <CheckBox android:id="@+id/cbFleetEnabled" android:text="Report to the panel" />
+</LinearLayout>
+<TextView android:id="@+id/tvFleetState" style="@style/CfgHint"
+    android:text="Not paired" />
+```
+
+В `MainActivity`:
+- в `openConfigView()` — заполнить поля из `FleetSettings.load(this)`, чекбокс
+  `cbFleetEnabled`, а `tvFleetState` показать как «Paired: `<id>`», если
+  `FleetSettings.load(this).paired`, иначе «Not paired»;
+- кнопка `btnFleetPair` — проверить `FleetSettings.isReady(url, code)`, иначе показать
+  тост с причиной;
+- при успехе (в отдельном потоке, чтобы не блокировать UI):
+  1. `val secret = FleetConfig.newDeviceSecret()`;
+  2. `val client = FleetClient(url, "", secret, SipTrustProvider.current(this))`;
+  3. `val deviceId = client.pair(code, name, Build.MODEL, Build.VERSION.RELEASE, BuildConfig.VERSION_NAME)` —
+     панель назначает идентификатор линии и отвечает им;
+  4. `FleetSettings.save(this, url, deviceId, secret, name, enabled = true)`;
+  5. `tvFleetState` → «Paired: `<deviceId>`».
+
+Привязку делает интерфейс, а не агент: агент — это только ритм «отчёт → команда».
+`FleetSettings.clearSecret(context)` — кнопка «забыть панель».
+
+- [ ] **Step 5: Убедиться, что тест проходит и проект собирается**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetSettingsTest*' --no-daemon`
+Expected: BUILD SUCCESSFUL, 3 теста зелёные.
+
+Run: `./gradlew assembleDebug --no-daemon`
+Expected: BUILD SUCCESSFUL.
+
+- [ ] **Step 6: Закоммитить**
+
+```bash
+git add app/src/main/java/com/callagent/gateway/fleet/FleetSettings.kt \
+        app/src/test/java/com/callagent/gateway/fleet/FleetSettingsTest.kt \
+        app/src/main/res/layout/activity_main.xml \
+        app/src/main/java/com/callagent/gateway/MainActivity.kt
+git commit -m "feat(fleet): раздел настроек панели и привязка устройства"
+```
+
+---
+
+### Task 6: HTTP-клиент агента
+
+**Files:**
+- Create: `app/src/main/java/com/callagent/gateway/fleet/FleetClient.kt`
+- Test: `app/src/test/java/com/callagent/gateway/fleet/FleetClientTest.kt`
+
+**Interfaces:**
+- Consumes: `FleetConfig`.
+- Produces:
+  ```kotlin
+  class FleetClient(
+      private val baseUrl: String,
+      private val deviceId: String,
+      private val deviceSecret: String,
+      private val trust: SipTrust? = null
+  ) {
+      fun pair(code: String, name: String, model: String, os: String, appVersion: String): String
+      fun hello(name: String, model: String, os: String, appVersion: String): Boolean
+      fun postStatus(json: String): Boolean
+      fun postResult(json: String): Boolean
+      fun pollCommand(timeoutMs: Int): String?      // null when there is nothing to do
+      fun openStream(channel: String): InputStream?  // a long-lived chunked body
+      fun close()
+  }
+  ```
+  `pair` returns the device id the panel assigned (the panel owns the line
+  identity; the phone learns it here), or throws `IllegalStateException` with the
+  panel's message.  Before pairing `deviceId` is empty — it is filled in from
+  the answer.
+
+- [ ] **Step 1: Написать падающий тест**
+
+Тест поднимает локальный HTTP-сервер (`com.sun.net.httpserver.HttpServer`, доступен в JVM-тестах) и проверяет пути, заголовок авторизации и разбор ответа.
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import com.sun.net.httpserver.HttpServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.net.InetSocketAddress
+
+class FleetClientTest {
+
+    private lateinit var server: HttpServer
+    private var lastPath: String = ""
+    private var lastAuth: String? = null
+    private var lastBody: String = ""
+    private var statusResponse: String = "{\"ok\":true}"
+
+    @Before
+    fun setUp() {
+        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            lastPath = exchange.requestURI.path
+            lastAuth = exchange.requestHeaders.getFirst("Authorization")
+            lastBody = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+            val bytes = statusResponse.toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        server.stop(0)
+    }
+
+    private fun client() = FleetClient(
+        "http://127.0.0.1:${server.address.port}", "gw-test", "secret-value"
+    )
+
+    @Test
+    fun `the status goes to the status endpoint with the secret`() {
+        assertTrue(client().postStatus("""{"battery":50}"""))
+        assertEquals("/agent/status", lastPath)
+        assertEquals("Bearer secret-value", lastAuth)
+        assertTrue(lastBody.contains("battery"))
+    }
+
+    @Test
+    fun `a failed status is reported as a failure`() {
+        server.removeContext("/")
+        server.createContext("/") { exchange ->
+            exchange.sendResponseHeaders(500, -1)
+            exchange.close()
+        }
+        assertTrue(!client().postStatus("{}"))
+    }
+
+    @Test
+    fun `nothing to do is reported as null`() {
+        statusResponse = ""
+        assertNull(client().pollCommand(1000))
+    }
+
+    @Test
+    fun `a command comes back as text`() {
+        statusResponse = """{"command":"listen_start"}"""
+        assertEquals("""{"command":"listen_start"}""", client().pollCommand(1000))
+        assertEquals("/agent/poll", lastPath)
+    }
+}
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetClientTest*' --no-daemon`
+Expected: FAILED — `Unresolved reference: FleetClient`.
+
+- [ ] **Step 3: Реализовать клиент**
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import com.callagent.gateway.sip.SipTrust
+import org.json.JSONObject
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
+
+/**
+ * The device's side of the panel connection.
+ *
+ * Plain HTTPS: the same client the update check uses, with the panel's
+ * certificate trusted the way SIP's is — through [SipTrust], so an imported
+ * private CA works for both.
+ */
+class FleetClient(
+    private val baseUrl: String,
+    private val deviceId: String,
+    private val deviceSecret: String,
+    private val trust: SipTrust? = null
+) {
+
+    /** How long a call may take before it is given up on. */
+    private val timeoutMs = 15_000
+
+    @Throws(Exception::class)
+    fun pair(
+        code: String,
+        name: String,
+        model: String,
+        os: String,
+        appVersion: String
+    ): String {
+        // The device id is not sent: the panel owns the line identity and
+        // answers with it.  Every value goes through JSONObject.quote — the
+        // name is typed by a human and may contain a quote or a newline.
+        val body = """{"code":${JSONObject.quote(code)},""" +
+            """"device_secret":${JSONObject.quote(deviceSecret)},""" +
+            """"name":${JSONObject.quote(name)},"model":${JSONObject.quote(model)},""" +
+            """"os":${JSONObject.quote(os)},"app_version":${JSONObject.quote(appVersion)}}"""
+        val response = post("/agent/pair", body, authenticate = false)
+        val id = extract(response, "device_id")
+        if (id.isEmpty()) throw IllegalStateException("the panel did not assign a device")
+        return id
+    }
+
+    fun hello(name: String, model: String, os: String, appVersion: String): Boolean =
+        post(
+            "/agent/hello",
+            """{"device_id":${JSONObject.quote(deviceId)},"name":${JSONObject.quote(name)},""" +
+                """"model":${JSONObject.quote(model)},"os":${JSONObject.quote(os)},""" +
+                """"app_version":${JSONObject.quote(appVersion)}}"""
+        ).isNotEmpty()
+
+    fun postStatus(json: String): Boolean = post("/agent/status", json).isNotEmpty()
+
+    fun postResult(json: String): Boolean = post("/agent/result", json).isNotEmpty()
+
+    /** The next command, or null when the panel had none. */
+    fun pollCommand(timeoutMs: Int): String? {
+        val connection = open("/agent/poll?timeout=" + (timeoutMs / 1000), timeoutMs + 5000)
+            ?: return null
+        return try {
+            val text = connection.inputStream.bufferedReader().readText().trim()
+            if (text.isEmpty()) null else text
+        } catch (e: Exception) {
+            null
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** The body of a long-lived stream; the caller reads it to the end. */
+    fun openStream(channel: String): InputStream? {
+        val connection = open("/agent/stream?channel=$channel", 0) ?: return null
+        return try {
+            connection.inputStream
+        } catch (e: Exception) {
+            connection.disconnect()
+            null
+        }
+    }
+
+    fun close() {}
+
+    private fun post(path: String, body: String, authenticate: Boolean = true): String {
+        val connection = open(path, timeoutMs) ?: return ""
+        return try {
+            connection.doOutput = true
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val text = connection.inputStream.bufferedReader().readText()
+            if (connection.responseCode in 200..299) text else ""
+        } catch (e: Exception) {
+            ""
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun open(path: String, readTimeoutMs: Int): HttpURLConnection? = try {
+        val connection = URL(baseUrl + path).openConnection() as HttpURLConnection
+        if (connection is HttpsURLConnection && trust != null) {
+            connection.sslSocketFactory = trust.socketFactory()
+        }
+        connection.requestMethod = if (path.contains("stream") || path.contains("poll")) "GET" else "POST"
+        connection.connectTimeout = timeoutMs
+        connection.readTimeout = readTimeoutMs
+        connection.setRequestProperty("Authorization", "Bearer $deviceSecret")
+        connection.setRequestProperty("Content-Type", "application/json")
+        connection.setRequestProperty("User-Agent", "devicetools")
+        connection.connect()
+        connection
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun extract(json: String, key: String): String = try {
+        org.json.JSONObject(json).optString(key)
+    } catch (e: Exception) {
+        ""
+    }
+}
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetClientTest*' --no-daemon`
+Expected: BUILD SUCCESSFUL, 4 теста зелёные.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+git add app/src/main/java/com/callagent/gateway/fleet/FleetClient.kt \
+        app/src/test/java/com/callagent/gateway/fleet/FleetClientTest.kt
+git commit -m "feat(fleet): HTTP-клиент панели"
+```
+
+---
+
+### Task 7: Сборщик телеметрии
+
+**Files:**
+- Create: `app/src/main/java/com/callagent/gateway/fleet/TelemetrySource.kt`
+- Create: `app/src/main/java/com/callagent/gateway/fleet/TelemetryCollector.kt`
+- Modify: `app/src/main/java/com/callagent/gateway/fleet/FleetStatus.kt` (добавить `networkTypeOf` как чистую функцию, если нужно)
+
+**Interfaces:**
+- Consumes: `FleetStatus`, `SimStatus`, `FleetSettings` (Task 5).
+- Produces:
+  ```kotlin
+  /**
+   * Everything the panel needs to know about the phone — without an Android
+   * Context.
+   *
+   * The agent depends on this interface, not on the platform: the agent can
+   * then be tested on a plain JVM, and it never holds a Context it could
+   * misuse.
+   */
+  interface TelemetrySource {
+      fun deviceId(): String
+      fun deviceName(): String
+      fun model(): String
+      fun androidRelease(): String
+      fun appVersion(): String
+      fun battery(): Pair<Int, Boolean>       // percent, charging
+      fun sims(): List<SimStatus>
+  }
+
+  class TelemetryCollector(private val context: Context) : TelemetrySource {
+      override fun deviceId(): String
+      override fun deviceName(): String
+      override fun model(): String
+      override fun androidRelease(): String
+      override fun appVersion(): String
+      override fun battery(): Pair<Int, Boolean>
+      override fun sims(): List<SimStatus>
+      fun networkType(slot: Int): String
+  }
+  ```
+  `networkType` — «5G», «LTE», «HSPA», «UMTS», «EDGE», «нет сети».
+  `deviceId()` и `deviceName()` берутся из `FleetSettings` (Task 5), остальное —
+  из платформы.
+
+- [ ] **Step 1: Написать падающий тест**
+
+Android-часть в JVM-тестах не проверяется, поэтому тест идёт на чистую функцию определения типа сети:
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class NetworkTypeTest {
+
+    @Test
+    fun `the network type is named`() {
+        assertEquals("5G", FleetNetwork.name(android.telephony.TelephonyManager.NETWORK_TYPE_NR))
+        assertEquals("LTE", FleetNetwork.name(android.telephony.TelephonyManager.NETWORK_TYPE_LTE))
+        assertEquals("HSPA", FleetNetwork.name(android.telephony.TelephonyManager.NETWORK_TYPE_HSPAP))
+        assertEquals("нет сети", FleetNetwork.name(android.telephony.TelephonyManager.NETWORK_TYPE_UNKNOWN))
+    }
+}
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `./gradlew testDebugUnitTest --tests '*NetworkTypeTest*' --no-daemon`
+Expected: FAILED — `Unresolved reference: FleetNetwork`.
+
+- [ ] **Step 3: Реализовать**
+
+В `FleetStatus.kt` добавить объект:
+
+```kotlin
+/** The network generation a SIM is on, in words the panel shows. */
+object FleetNetwork {
+
+    fun name(networkType: Int): String = when (networkType) {
+        android.telephony.TelephonyManager.NETWORK_TYPE_NR -> "5G"
+        android.telephony.TelephonyManager.NETWORK_TYPE_LTE -> "LTE"
+        android.telephony.TelephonyManager.NETWORK_TYPE_HSPAP,
+        android.telephony.TelephonyManager.NETWORK_TYPE_HSPA,
+        android.telephony.TelephonyManager.NETWORK_TYPE_HSDPA,
+        android.telephony.TelephonyManager.NETWORK_TYPE_UMTS -> "HSPA"
+        android.telephony.TelephonyManager.NETWORK_TYPE_GPRS,
+        android.telephony.TelephonyManager.NETWORK_TYPE_EDGE -> "EDGE"
+        android.telephony.TelephonyManager.NETWORK_TYPE_CDMA -> "CDMA"
+        else -> "нет сети"
+    }
+}
+```
+
+`TelemetryCollector` — тонкий слой над платформой: `BatteryManager.getIntProperty(BATTERY_PROPERTY_CAPACITY)` и `isCharging` из `ACTION_BATTERY_CHANGED`; SIM — `SubscriptionManager.getActiveSubscriptionInfoList()` (оператор, номер, `simSlotIndex`, `subscriptionId`), уровень — `CellInfo` через `TelephonyManager.createForSubscriptionId(subId).cellInfo` (берётся `dbm` у `CellInfoLte`/`CellInfoWcdma`/`CellInfoGsm`/`CellInfoNr`).
+
+`TelemetrySource.kt` — интерфейс выше, без платформенных импортов:
+
+```kotlin
+package com.callagent.gateway.fleet
+
+/**
+ * Everything the panel needs to know about the phone — without an Android
+ * Context.
+ *
+ * The agent depends on this interface, not on the platform: the agent can
+ * then be tested on a plain JVM, and it never holds a Context it could
+ * misuse.
+ */
+interface TelemetrySource {
+    fun deviceId(): String
+    fun deviceName(): String
+    fun model(): String
+    fun androidRelease(): String
+    fun appVersion(): String
+    fun battery(): Pair<Int, Boolean>       // percent, charging
+    fun sims(): List<SimStatus>
+}
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит и проект собирается**
+
+Run: `./gradlew testDebugUnitTest --tests '*NetworkTypeTest*' --no-daemon`
+Expected: BUILD SUCCESSFUL.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+git add app/src/main/java/com/callagent/gateway/fleet/
+git commit -m "feat(fleet): сбор телеметрии — заряд, SIM, сеть"
+```
+
+---
+
+### Task 8: Агент и его изоляция от SIP-моста
+
+**Files:**
+- Create: `app/src/main/java/com/callagent/gateway/fleet/FleetHost.kt`
+- Create: `app/src/main/java/com/callagent/gateway/fleet/FleetAgent.kt`
+- Test: `app/src/test/java/com/callagent/gateway/fleet/FleetAgentTest.kt`
+- Modify: `app/src/main/java/com/callagent/gateway/service/GatewayService.kt` (старт/стоп агента)
+
+**Interfaces:**
+- Consumes: `FleetClient`, `CommandRouter`, `FleetStatus`, `TelemetrySource`, `FleetSettings`.
+- Produces:
+  ```kotlin
+  interface FleetHost {
+      fun sipRegistered(): Boolean
+      fun bridgeStateName(): String
+      fun onlineSinceMs(): Long
+      fun journal(limit: Int): List<String>        // готовые строки JSON
+      fun sendSms(to: String, text: String): String  // id сообщения
+      fun sendUssd(code: String): String            // ответ оператора
+  }
+
+  class FleetAgent(
+      private val telemetry: TelemetrySource,
+      private val host: FleetHost,
+      private val client: FleetClient?
+  ) {
+      fun start()
+      fun stop()
+      val running: Boolean
+      fun statusLine(): String      // «Connected», «Waiting for the panel», «Off»
+      fun tick()                    // один проход цикла — чтобы им мог управлять тест
+      fun handle(commandJson: String)
+  }
+  ```
+  `FleetAgent` выполняет команды, которые не трогают радио, сам; команды
+  `send_sms` и `ussd` передаёт в `FleetHost` (там, где уже есть доступ к
+  `SmsOutbox` и `GsmCallManager`).
+  У агента **нет `Context`**: всё, что он знает о телефоне, приходит через
+  `TelemetrySource`. Так агент тестируется на обычной JVM и не может случайно
+  дотянуться до настроек, файлов и радио.
+
+- [ ] **Step 1: Написать падающий тест**
+
+Ключевое свойство — изоляция: исключение внутри агента не должно его убить и
+не должно влиять на хост.
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FleetAgentTest {
+
+    /** A telemetry source that fails every call the agent might make. */
+    private class BrokenTelemetry : TelemetrySource {
+        override fun deviceId(): String = throw RuntimeException("device is down")
+        override fun deviceName(): String = throw RuntimeException("device is down")
+        override fun model(): String = throw RuntimeException("device is down")
+        override fun androidRelease(): String = throw RuntimeException("device is down")
+        override fun appVersion(): String = throw RuntimeException("device is down")
+        override fun battery(): Pair<Int, Boolean> = throw RuntimeException("device is down")
+        override fun sims(): List<SimStatus> = throw RuntimeException("device is down")
+    }
+
+    /** A host that fails every call the agent might make. */
+    private class BrokenHost : FleetHost {
+        override fun sipRegistered(): Boolean = throw RuntimeException("host is down")
+        override fun bridgeStateName(): String = throw RuntimeException("host is down")
+        override fun onlineSinceMs(): Long = throw RuntimeException("host is down")
+        override fun journal(limit: Int): List<String> = throw RuntimeException("host is down")
+        override fun sendSms(to: String, text: String): String = throw RuntimeException("host is down")
+        override fun sendUssd(code: String): String = throw RuntimeException("host is down")
+    }
+
+    @Test
+    fun `a failing host does not stop the agent`() {
+        val agent = FleetAgent.withoutNetwork(BrokenTelemetry(), BrokenHost())
+        agent.start()
+        agent.tick()
+        assertTrue(agent.running)
+        agent.stop()
+    }
+
+    @Test
+    fun `the agent says when it is not connected`() {
+        val agent = FleetAgent.withoutNetwork(BrokenTelemetry(), BrokenHost())
+        assertEquals("Off", agent.statusLine())
+        agent.start()
+        agent.tick()
+        assertEquals("Waiting for the panel", agent.statusLine())
+        agent.stop()
+    }
+
+    @Test
+    fun `stopping the agent is final`() {
+        val agent = FleetAgent.withoutNetwork(BrokenTelemetry(), BrokenHost())
+        agent.start()
+        agent.stop()
+        agent.tick()
+        assertTrue(!agent.running)
+    }
+}
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetAgentTest*' --no-daemon`
+Expected: FAILED — `Unresolved reference: FleetAgent`.
+
+- [ ] **Step 3: Реализовать агента**
+
+`FleetHost.kt` — интерфейс выше. `FleetAgent.kt`:
+
+```kotlin
+package com.callagent.gateway.fleet
+
+import android.util.Log
+import org.json.JSONObject
+
+/**
+ * The device's half of the panel connection.
+ *
+ * It runs on its own thread and shares nothing with the SIP client except
+ * the host interface, which it calls defensively: an exception in the host
+ * is caught here, logged, and the agent carries on.  A panel that asks for
+ * something impossible must not be able to take the gateway down.
+ *
+ * There is no Context in here on purpose: the agent learns about the phone
+ * through [TelemetrySource] and can therefore be tested on a plain JVM.
+ */
+class FleetAgent(
+    private val telemetry: TelemetrySource,
+    private val host: FleetHost,
+    private val client: FleetClient?
+) {
+
+    @Volatile private var started = false
+    @Volatile private var worker: Thread? = null
+    @Volatile private var connected = false
+
+    /** True from start() until stop(): the agent is meant to be alive. */
+    val running: Boolean get() = started
+
+    companion object {
+        private const val TAG = "FleetAgent"
+
+        /** How often the device reports what it is doing. */
+        private const val STATUS_INTERVAL_MS = 30_000
+
+        /** How long to wait for a command before looking around again. */
+        private const val POLL_TIMEOUT_MS = 25_000
+
+        /** For tests: an agent with no network. */
+        fun withoutNetwork(telemetry: TelemetrySource, host: FleetHost) =
+            FleetAgent(telemetry, host, null)
+    }
+
+    fun start() {
+        if (started) return
+        started = true
+        worker = Thread({ loop() }, "fleet-agent").apply { isDaemon = true; start() }
+    }
+
+    fun stop() {
+        started = false
+        worker?.interrupt()
+        worker = null
+        connected = false
+    }
+
+    fun statusLine(): String = when {
+        !running -> "Off"
+        connected -> "Connected"
+        else -> "Waiting for the panel"
+    }
+
+    /** One pass of the loop, exposed so a test can drive it. */
+    fun tick() {
+        if (!started) return
+        val link = client
+        if (link == null) {
+            connected = false
+            return
+        }
+        try {
+            sendStatus()
+            connected = true
+        } catch (e: Exception) {
+            Log.w(TAG, "status failed: ${e.message}")
+            connected = false
+        }
+    }
+
+    private fun loop() {
+        while (!Thread.currentThread().isInterrupted) {
+            try {
+                tick()
+                val command = client?.pollCommand(POLL_TIMEOUT_MS)
+                if (command != null) handle(command)
+                Thread.sleep(STATUS_INTERVAL_MS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (e: Exception) {
+                Log.w(TAG, "agent pass failed: ${e.message}")
+                try { Thread.sleep(5_000) } catch (i: InterruptedException) { return }
+            }
+        }
+    }
+
+    private fun sendStatus() {
+        val (percent, charging) = telemetry.battery()
+        val status = FleetStatus(
+            deviceId = telemetry.deviceId(),
+            deviceName = telemetry.deviceName(),
+            model = telemetry.model(),
+            androidRelease = telemetry.androidRelease(),
+            appVersion = telemetry.appVersion(),
+            batteryPercent = percent,
+            charging = charging,
+            sims = telemetry.sims(),
+            sipRegistered = host.sipRegistered(),
+            bridgeState = host.bridgeStateName(),
+            onlineSinceMs = host.onlineSinceMs(),
+            collectedAtMs = System.currentTimeMillis()
+        )
+        client?.postStatus(FleetStatusJson.toJson(status))
+    }
+
+    /** Run one command; a failure is reported, never thrown. */
+    fun handle(commandJson: String) {
+        try {
+            val obj = JSONObject(commandJson)
+            val name = obj.optString("command")
+            // The panel sends the arguments as a JSON object, not as a string.
+            val args = obj.optJSONObject("args")?.toString() ?: "{}"
+            when (val parsed = CommandRouter.parse(name, args)) {
+                is Parsed.Ok -> run(parsed.command)
+                is Parsed.Err -> client?.postResult(
+                    """{"ok":false,"error":${JSONObject.quote(parsed.reason)}}"""
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "command failed: ${e.message}")
+        }
+    }
+
+    private fun run(command: FleetCommand) {
+        when (command) {
+            is FleetCommand.SendSms -> {
+                val id = host.sendSms(command.to, command.text)
+                client?.postResult("""{"ok":true,"id":${JSONObject.quote(id)}}""")
+            }
+            is FleetCommand.Ussd -> {
+                val response = host.sendUssd(command.code)
+                client?.postResult("""{"ok":true,"response":${JSONObject.quote(response)}}""")
+            }
+            is FleetCommand.Journal -> {
+                val entries = host.journal(command.limit)
+                client?.postResult("""{"ok":true,"entries":${entries.joinToString(",")}}""")
+            }
+            else -> client?.postResult("""{"ok":true}""")
+        }
+    }
+}
+```
+
+`JSONObject.quote` — статический метод `org.json.JSONObject` (доступен с API 1), экранирует
+строку для JSON. Никаких самописных «кавычек»: только системный API.
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `./gradlew testDebugUnitTest --tests '*FleetAgentTest*' --no-daemon`
+Expected: BUILD SUCCESSFUL, 3 теста зелёные.
+
+- [ ] **Step 5: Подключить агента к сервису**
+
+В `GatewayService`:
+- в `onCreate` — если `FleetSettings.load(this).enabled` и задан адрес и секрет:
+
+  ```kotlin
+  val fleetSettings = FleetSettings.load(this)
+  fleetAgent = FleetAgent(
+      TelemetryCollector(this),
+      this as FleetHost,
+      FleetClient(
+          fleetSettings.serverUrl,
+          fleetSettings.deviceId,
+          fleetSettings.deviceSecret,
+          SipTrustProvider.current(this)
+      )
+  )
+  fleetAgent.start()
+  ```
+
+- реализовать `FleetHost` на самом `GatewayService`:
+  - `sipRegistered()` → `sipClient?.registered == true`;
+  - `bridgeStateName()` → `orchestrator?.bridgeState?.name ?: "IDLE"`;
+  - `onlineSinceMs()` → поле `onlineSince`;
+  - `journal(limit)` → `CallLogStore.getEntries(this).take(limit).map { jsonOf(it) }`,
+    где `jsonOf` собирает `JSONObject` с полями `direction`, `number`, `timestamp`,
+    `duration`, `type`, `text`, `status` — записи `TYPE_CALL` и `TYPE_SMS` лежат
+    в одном списке, отдельная история SMS не нужна;
+  - `sendSms(to, text)` → `SmsOutbox.add(this, OutboundSms(SmsStore.newId(), to, text, subId))` + `dispatchOutbox()`;
+  - `sendUssd(code)` → `GsmCallManager.sendUssd(this, code, subId) { response, failure -> … }` с ответом через `CountDownLatch` (таймаут 10 с).
+- в `onDestroy` — `fleetAgent?.stop()`.
+
+- [ ] **Step 6: Закоммитить**
+
+```bash
+git add app/src/main/java/com/callagent/gateway/fleet/ \
+        app/src/main/java/com/callagent/gateway/service/GatewayService.kt
+git commit -m "feat(fleet): агент телеметрии в сервисе шлюза"
+```
+
+---
+
+### Task 9: Каркас панели: репозиторий, конфиг, база
+
+**Files:**
+- Create: `~/Desktop/Minimax/fleet-console/pyproject.toml`
+- Create: `~/Desktop/Minimax/fleet-console/app/__init__.py`
+- Create: `~/Desktop/Minimax/fleet-console/app/config.py`
+- Create: `~/Desktop/Minimax/fleet-console/app/db.py`
+- Create: `~/Desktop/Minimax/fleet-console/app/schema.sql`
+- Create: `~/Desktop/Minimax/fleet-console/app/hub.py`
+- Create: `~/Desktop/Minimax/fleet-console/app/main.py`
+- Create: `~/Desktop/Minimax/fleet-console/app/static/.gitkeep`
+- Create: `~/Desktop/Minimax/fleet-console/app/templates/.gitkeep`
+- Create: `~/Desktop/Minimax/fleet-console/tests/conftest.py`
+- Create: `~/Desktop/Minimax/fleet-console/tests/test_db.py`
+
+**Interfaces:**
+- Produces:
+  - `app.config.Settings` — dataclass: `bot_token`, `bot_name`, `bootstrap_telegram_id`, `secret_key`, `db_path`, `base_url`, `session_max_age_sec`.
+  - `app.config.load_settings(env: dict) -> Settings` — бросает `ValueError`, если `bot_token` или `secret_key` пустые.
+  - `app.db.connect(path) -> sqlite3.Connection` — `row_factory = sqlite3.Row`, `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`.
+  - `app.db.migrate(conn)` — применяет `schema.sql` (идемпотентно, `CREATE TABLE IF NOT EXISTS`).
+  - `app.hub.Hub` — шина команд (потокобезопасные очереди на устройство). Создаётся здесь, чтобы `main.py` поднимался с первого шага; Task 12 добавляет к нему эндпойнты агента.
+  - Схема таблиц: `users`, `telegram_identities`, `devices`, `device_grants`, `user_capabilities`, `pairing_codes`, `device_status`, `audit_log`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+`tests/test_db.py`:
+
+```python
+from app.db import connect, migrate
+
+
+def test_migration_creates_the_tables(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    names = {r["name"] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"users", "telegram_identities", "devices", "device_grants",
+            "user_capabilities", "pairing_codes", "device_status",
+            "audit_log"} <= names
+
+
+def test_migration_is_idempotent(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    migrate(conn)
+    assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `cd ~/Desktop/Minimax/fleet-console && python3 -m pytest tests/test_db.py -v`
+Expected: FAILED — `ModuleNotFoundError: No module named 'app.db'`.
+
+- [ ] **Step 3: Реализовать**
+
+`app/config.py`:
+
+```python
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Settings:
+    bot_token: str
+    bootstrap_telegram_id: str
+    secret_key: str
+    db_path: str
+    base_url: str
+    session_max_age_sec: int = 1800
+    bot_name: str = ""
+
+
+def load_settings(env=None) -> Settings:
+    env = env if env is not None else os.environ
+    bot_token = env.get("FLEET_BOT_TOKEN", "").strip()
+    secret_key = env.get("FLEET_SECRET_KEY", "").strip()
+    if not bot_token:
+        raise ValueError("FLEET_BOT_TOKEN is not set")
+    if not secret_key:
+        raise ValueError("FLEET_SECRET_KEY is not set")
+    return Settings(
+        bot_token=bot_token,
+        bootstrap_telegram_id=env.get("FLEET_BOOTSTRAP_TELEGRAM_ID", "").strip(),
+        secret_key=secret_key,
+        db_path=env.get("FLEET_DB_PATH", "data/fleet.db"),
+        base_url=env.get("FLEET_BASE_URL", "http://127.0.0.1:8080").rstrip("/"),
+        session_max_age_sec=int(env.get("FLEET_SESSION_MAX_AGE", "1800")),
+        bot_name=env.get("FLEET_BOT_NAME", "").strip(),
+    )
+```
+
+`app/db.py`:
+
+```python
+import sqlite3
+from pathlib import Path
+
+SCHEMA = Path(__file__).with_name("schema.sql")
+
+
+def connect(path) -> sqlite3.Connection:
+    path = str(path)
+    if path != ":memory:":
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA.read_text())
+    conn.commit()
+```
+
+`app/main.py` — каркас приложения. Роутеры подключаются по мере появления: Task 10
+добавляет `auth.router`, Task 12 — `agent_api.router`, Task 13 — `panel_api.router`,
+Task 16 — `admin_api.router`; каждый вносит свою строку `app.include_router(...)`
+в `create_app`. Так каркас поднимается уже на первом шаге, и ни одна задача не ждёт
+модулей, которых ещё нет.
+
+```python
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from .config import Settings, load_settings
+from .db import connect, migrate
+from .hub import Hub
+
+BASE_DIR = Path(__file__).parent
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+
+def create_app(settings: Settings | None = None, db=None, hub: Hub | None = None) -> FastAPI:
+    settings = settings if settings is not None else load_settings()
+    app = FastAPI()
+    app.state.settings = settings
+    app.state.db = db if db is not None else connect(settings.db_path)
+    if db is None:
+        migrate(app.state.db)
+    app.state.hub = hub if hub is not None else Hub()
+    app.state.templates = templates
+    app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+    return app
+```
+
+Модуля `app` на уровне файла нет намеренно: настройки читаются из окружения, и
+импорт `app.main` в тестах не должен требовать `FLEET_BOT_TOKEN`. Запуск в
+продакшене — `uvicorn app.main:create_app --factory`.
+
+`app/hub.py` — шина команд между панелью и телефонами (потокобезопасные очереди
+на устройство):
+
+```python
+import queue
+import threading
+
+
+class Hub:
+    """The live link between the panel and the devices."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._commands: dict[str, queue.Queue] = {}
+        self._results: dict[str, queue.Queue] = {}
+        self._streams: set[tuple[str, str]] = set()
+
+    def _q(self, store: dict, device_id: str) -> queue.Queue:
+        with self._lock:
+            if device_id not in store:
+                store[device_id] = queue.Queue()
+            return store[device_id]
+
+    def queue_command(self, device_id: str, command: str, args: dict) -> None:
+        self._q(self._commands, device_id).put({"command": command, "args": args})
+
+    def take_command(self, device_id: str, timeout: float):
+        try:
+            return self._q(self._commands, device_id).get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def put_result(self, device_id: str, result: dict) -> None:
+        self._q(self._results, device_id).put(result)
+
+    def take_result(self, device_id: str):
+        try:
+            return self._q(self._results, device_id).get_nowait()
+        except queue.Empty:
+            return None
+
+    def register_stream(self, device_id: str, channel: str) -> None:
+        with self._lock:
+            self._streams.add((device_id, channel))
+
+    def unregister_stream(self, device_id: str, channel: str) -> None:
+        with self._lock:
+            self._streams.discard((device_id, channel))
+
+    def has_stream(self, device_id: str, channel: str) -> bool:
+        with self._lock:
+            return (device_id, channel) in self._streams
+```
+
+`tests/conftest.py` — общие помощники для всех тестов панели:
+
+```python
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.config import Settings
+
+
+def _settings(tmp_path) -> Settings:
+    return Settings(
+        bot_token="test-token",
+        bootstrap_telegram_id="1",
+        secret_key="test-secret",
+        db_path=str(tmp_path / "fleet.db"),
+        base_url="http://testserver",
+        session_max_age_sec=1800,
+        bot_name="fleet_test_bot",
+    )
+
+
+def _app(tmp_path):
+    """An app on an empty database, plus the connection to look into."""
+    from app.db import connect, migrate
+    from app.hub import Hub
+    from app.main import create_app
+
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    return app, conn
+
+
+def _session_for(app, user_id: int) -> str:
+    """A signed session cookie for the given user."""
+    # Imported here, not at module level: app.auth appears in Task 10, and
+    # until then every test must still be able to import this file.
+    from app.auth import serializer
+
+    return serializer(app.state.settings.secret_key).dumps({"user_id": user_id})
+
+
+def _agent(conn, user_id: int = 2, role: str = "agent") -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO users(id, display_name, role, created_at)"
+        " VALUES(?, 'Agent', ?, 0)", (user_id, role))
+    conn.commit()
+
+
+def _device(conn, device_id: str = "gw-1", name: str = "Bandit-1001") -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO devices(id, name, secret_hash, model, app_version)"
+        " VALUES(?, ?, 'hash', 'Pixel 4a', '1.4.29')", (device_id, name))
+    conn.commit()
+```
+
+`app/schema.sql`:
+
+```sql
+CREATE TABLE IF NOT EXISTS users (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    display_name TEXT NOT NULL,
+    role         TEXT NOT NULL DEFAULT 'agent',   -- 'admin' | 'agent'
+    created_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telegram_identities (
+    telegram_id   TEXT PRIMARY KEY,
+    user_id       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    username      TEXT NOT NULL DEFAULT '',
+    display_name  TEXT NOT NULL DEFAULT '',
+    linked_at     INTEGER,
+    pending_since INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    secret_hash    TEXT NOT NULL,
+    model          TEXT NOT NULL DEFAULT '',
+    os_version     TEXT NOT NULL DEFAULT '',
+    app_version    TEXT NOT NULL DEFAULT '',
+    paired_at      INTEGER,
+    last_seen_ms   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS device_grants (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    device_id  TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    granted_at INTEGER NOT NULL,
+    granted_by INTEGER REFERENCES users(id),
+    PRIMARY KEY (user_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_capabilities (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    capability TEXT NOT NULL,
+    allowed   INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (user_id, capability)
+);
+
+CREATE TABLE IF NOT EXISTS pairing_codes (
+    code       TEXT PRIMARY KEY,
+    device_id  TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at    INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS device_status (
+    device_id     TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+    payload       TEXT NOT NULL,
+    collected_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms      INTEGER NOT NULL,
+    user_id    INTEGER REFERENCES users(id),
+    telegram_id TEXT NOT NULL DEFAULT '',
+    action     TEXT NOT NULL,
+    device_id  TEXT NOT NULL DEFAULT '',
+    detail     TEXT NOT NULL DEFAULT ''
+);
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `python3 -m pytest tests/test_db.py -v`
+Expected: 2 passed.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git init && git add . && git commit -m "feat: каркас панели — конфигурация и схема базы"
+```
+
+---
+
+### Task 10: Вход через Telegram и привязка аккаунтов
+
+**Files:**
+- Create: `~/Desktop/Minimax/fleet-console/app/auth.py`
+- Create: `~/Desktop/Minimax/fleet-console/app/templates/login.html`
+- Modify: `~/Desktop/Minimax/fleet-console/app/main.py` (подключить `auth.router`)
+- Test: `~/Desktop/Minimax/fleet-console/tests/test_auth.py`
+
+**Interfaces:**
+- Consumes: `app.config.Settings`, `app.db`.
+- Produces:
+  - `auth.verify_telegram_hash(bot_token: str, fields: dict) -> bool` — HMAC-SHA256 от отсортированных полей, как требует Telegram.
+  - `auth.find_or_create_user(conn, telegram_id, username, display_name, bootstrap_id) -> (user_id, is_admin)` — если `telegram_id == bootstrap_id`, это админ; иначе ищет привязку; иначе создаёт запись «ожидает привязки» и возвращает `user_id=None`.
+  - `auth.link_identity(conn, telegram_id, user_id)` — привязывает Telegram к агенту (upsert: строки может ещё не быть).
+  - `auth.session_cookie(response, user_id, settings)` / `auth.current_user(request)` — сессия в подписанной cookie.
+  - `auth.router` — `GET /login` (страница входа), `POST /auth/telegram` (проверка подписи Telegram, вход, редирект на `/`; если аккаунт ещё не привязан — редирект обратно на `/login?pending=1`).
+
+- [ ] **Step 1: Написать падающий тест**
+
+```python
+import hashlib
+import hmac
+
+from app import auth
+
+
+def telegram_fields(bot_token: str, telegram_id: str = "42"):
+    fields = {
+        "id": telegram_id,
+        "first_name": "Иван",
+        "username": "ivan",
+        "auth_date": "1700000000",
+    }
+    data = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    fields["hash"] = hmac.new(
+        bot_token.encode(), data.encode(), hashlib.sha256
+    ).hexdigest()
+    return fields
+
+
+def test_a_telegram_signature_is_accepted():
+    fields = telegram_fields("token")
+    assert auth.verify_telegram_hash("token", fields)
+
+
+def test_a_wrong_signature_is_refused():
+    fields = telegram_fields("token")
+    fields["hash"] = "0" * 64
+    assert not auth.verify_telegram_hash("token", fields)
+
+
+def test_changed_fields_break_the_signature():
+    fields = telegram_fields("token")
+    fields["first_name"] = "Пётр"
+    assert not auth.verify_telegram_hash("token", fields)
+
+
+def test_the_bootstrap_account_is_the_admin(tmp_path):
+    conn = auth.test_connection(tmp_path)
+    user_id, is_admin = auth.find_or_create_user(
+        conn, "777", "boss", "Boss", bootstrap_id="777")
+    assert is_admin
+    assert user_id is not None
+
+
+def test_an_unlinked_account_waits_for_the_administrator(tmp_path):
+    conn = auth.test_connection(tmp_path)
+    user_id, is_admin = auth.find_or_create_user(
+        conn, "778", "guest", "Guest", bootstrap_id="777")
+    assert not is_admin
+    assert user_id is None
+
+
+def test_two_telegram_accounts_can_belong_to_one_agent(tmp_path):
+    conn = auth.test_connection(tmp_path)
+    owner_id, _ = auth.find_or_create_user(conn, "1", "a", "A", bootstrap_id="1")
+    auth.link_identity(conn, "2", owner_id)
+    second_id, is_admin = auth.find_or_create_user(conn, "2", "b", "B", bootstrap_id="1")
+    assert second_id == owner_id
+    assert not is_admin
+
+
+def test_the_login_endpoint_refuses_a_bad_signature(tmp_path):
+    app, conn = _app(tmp_path)
+    client = app.test_client()
+    response = client.post("/auth/telegram", data={"id": "42", "hash": "0" * 64})
+    assert response.status_code == 400
+
+
+def test_an_unlinked_account_comes_back_to_the_login_page(tmp_path):
+    app, conn = _app(tmp_path)
+    client = app.test_client()
+    fields = telegram_fields(app.state.settings.bot_token, telegram_id="778")
+    response = client.post("/auth/telegram", data=fields, follow_redirects=False)
+    assert response.status_code == 303
+    assert "/login?pending=1" in response.headers["location"]
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `python3 -m pytest tests/test_auth.py -v`
+Expected: FAILED — `ModuleNotFoundError: No module named 'app.auth'`.
+
+- [ ] **Step 3: Реализовать**
+
+`app/auth.py`:
+
+```python
+import hashlib
+import hmac
+import time
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import RedirectResponse
+from itsdangerous import URLSafeTimedSerializer
+
+from .config import Settings
+from .db import connect, migrate
+
+router = APIRouter()
+
+
+def verify_telegram_hash(bot_token: str, fields: dict) -> bool:
+    """The signature Telegram puts into the login widget payload."""
+    given = fields.get("hash", "")
+    if not given:
+        return False
+    check = {k: v for k, v in fields.items() if k != "hash"}
+    data = "\n".join(f"{k}={check[k]}" for k in sorted(check))
+    expected = hmac.new(
+        bot_token.encode(), data.encode(), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, given)
+
+
+def test_connection(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    return conn
+
+
+def find_or_create_user(conn, telegram_id: str, username: str,
+                        display_name: str, bootstrap_id: str = ""):
+    """Return (user_id, is_admin); user_id is None while nobody has linked it."""
+    row = conn.execute(
+        "SELECT user_id FROM telegram_identities WHERE telegram_id = ?",
+        (telegram_id,)).fetchone()
+    if row and row["user_id"]:
+        user = conn.execute(
+            "SELECT role FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+        return row["user_id"], bool(user and user["role"] == "admin")
+
+    if bootstrap_id and telegram_id == bootstrap_id:
+        now = int(time.time() * 1000)
+        cur = conn.execute(
+            "INSERT INTO users(display_name, role, created_at) VALUES(?, 'admin', ?)",
+            (display_name or username or telegram_id, now))
+        user_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO telegram_identities(telegram_id, user_id, username,"
+            " display_name, linked_at) VALUES(?,?,?,?,?)",
+            (telegram_id, user_id, username, display_name, now))
+        conn.commit()
+        return user_id, True
+
+    conn.execute(
+        "INSERT INTO telegram_identities(telegram_id, user_id, username,"
+        " display_name, linked_at, pending_since)"
+        " VALUES(?, NULL, ?, ?, NULL, ?)"
+        " ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username,"
+        " display_name=excluded.display_name, pending_since=excluded.pending_since",
+        (telegram_id, username, display_name, int(time.time() * 1000)))
+    conn.commit()
+    return None, False
+
+
+def link_identity(conn, telegram_id: str, user_id: int) -> None:
+    """Attach a Telegram account to an agent.  The row may not exist yet."""
+    conn.execute(
+        "INSERT INTO telegram_identities(telegram_id, user_id, linked_at)"
+        " VALUES(?, ?, ?)"
+        " ON CONFLICT(telegram_id) DO UPDATE SET user_id = excluded.user_id,"
+        " linked_at = excluded.linked_at",
+        (telegram_id, user_id, int(time.time() * 1000)))
+    conn.commit()
+
+
+def serializer(secret_key: str) -> URLSafeTimedSerializer:
+    return URLSafeTimedSerializer(secret_key, salt="fleet-session")
+
+
+def session_cookie(response, user_id: int, settings: Settings) -> None:
+    """Put a signed session into the response."""
+    token = serializer(settings.secret_key).dumps({"user_id": user_id})
+    response.set_cookie(
+        "fleet-session", token,
+        max_age=settings.session_max_age_sec,
+        httponly=True,
+        samesite="lax",
+        secure=settings.base_url.startswith("https"),
+    )
+
+
+def current_user(request: Request):
+    """The signed-in user row, or None."""
+    raw = request.cookies.get("fleet-session")
+    if not raw:
+        return None
+    settings = request.app.state.settings
+    try:
+        data = serializer(settings.secret_key).loads(
+            raw, max_age=settings.session_max_age_sec)
+    except Exception:
+        return None
+    user_id = data.get("user_id")
+    if user_id is None:
+        return None
+    return request.app.state.db.execute(
+        "SELECT id, display_name, role FROM users WHERE id = ?",
+        (user_id,)).fetchone()
+
+
+@router.get("/login")
+def login_page(request: Request):
+    return request.app.state.templates.TemplateResponse(
+        request=request, name="login.html", context={})
+
+
+@router.post("/auth/telegram")
+async def auth_telegram(request: Request):
+    """Check the signature Telegram puts into the login widget, then sign in."""
+    form = await request.form()
+    fields = {k: str(v) for k, v in form.items()}
+    settings = request.app.state.settings
+    if not verify_telegram_hash(settings.bot_token, fields):
+        raise HTTPException(status_code=400, detail="bad signature")
+    user_id, _ = find_or_create_user(
+        request.app.state.db,
+        fields.get("id", ""),
+        fields.get("username", ""),
+        fields.get("first_name", ""),
+        bootstrap_id=settings.bootstrap_telegram_id,
+    )
+    if user_id is None:
+        # Nobody has linked this Telegram yet: the administrator has to do it.
+        return RedirectResponse("/login?pending=1", status_code=303)
+    response = RedirectResponse("/", status_code=303)
+    session_cookie(response, user_id, settings)
+    return response
+```
+
+`app/templates/login.html` — страница с виджетом Telegram:
+
+```html
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Панель парка — вход</title>
+  <script async src="https://telegram.org/js/telegram-widget.js?22"
+          data-telegram-login="{{ request.app.state.settings.bot_name }}"
+          data-size="large"
+          data-auth-url="/auth/telegram"
+          data-request-access="write"></script>
+</head>
+<body>
+  <h1>Панель парка шлюзов</h1>
+  {% if request.query_params.get('pending') %}
+  <p>Этот Telegram ещё не привязан ни к одному агенту. Попросите администратора
+     привязать его в разделе «Админка».</p>
+  {% else %}
+  <p>Войдите через Telegram.</p>
+  {% endif %}
+</body>
+</html>
+```
+
+- [ ] **Step 4: Подключить роутер и убедиться, что тест проходит**
+
+В `app/main.py`, в `create_app`:
+
+```python
+    from . import auth
+    app.include_router(auth.router)
+```
+
+Run: `python3 -m pytest tests/test_auth.py -v`
+Expected: 8 passed.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add . && git commit -m "feat: вход через Telegram и привязка аккаунтов"
+```
+
+---
+
+### Task 11: Права: линии и функции
+
+**Files:**
+- Create: `~/Desktop/Minimax/fleet-console/app/permissions.py`
+- Test: `~/Desktop/Minimax/fleet-console/tests/test_permissions.py`
+
+**Interfaces:**
+- Produces:
+  ```python
+  CAPABILITIES = ("view", "call_log", "sms_read", "sms_send", "listen",
+                  "ussd", "remote_screen", "manage")
+  DEFAULT_AGENT_CAPABILITIES = ("view", "call_log", "sms_read", "sms_send", "listen")
+
+  def may(conn, user_id: int, device_id: str, capability: str) -> bool
+  def visible_devices(conn, user_id: int) -> list[str]
+  def set_capability(conn, user_id: int, capability: str, allowed: bool) -> None
+  def set_grant(conn, user_id: int, device_id: str, granted_by: int | None) -> None
+  ```
+  Админ (`role == 'admin'`) может всё, без исключений.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```python
+from app import permissions
+from app.db import connect, migrate
+
+
+def conn_with_admin(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    conn.execute("INSERT INTO users(id, display_name, role, created_at)"
+                 " VALUES(1, 'Boss', 'admin', 0)")
+    conn.execute("INSERT INTO users(id, display_name, role, created_at)"
+                 " VALUES(2, 'Agent', 'agent', 0)")
+    conn.execute("INSERT INTO devices(id, name, secret_hash)"
+                 " VALUES('gw-1', 'Line 1', 'x')")
+    conn.execute("INSERT INTO devices(id, name, secret_hash)"
+                 " VALUES('gw-2', 'Line 2', 'y')")
+    conn.commit()
+    return conn
+
+
+def test_an_admin_may_do_everything(tmp_path):
+    conn = conn_with_admin(tmp_path)
+    assert permissions.may(conn, 1, "gw-1", "ussd")
+    assert permissions.may(conn, 1, "gw-2", "remote_screen")
+    assert permissions.may(conn, 1, "gw-2", "manage")
+
+
+def test_an_agent_may_not_use_the_admin_functions(tmp_path):
+    conn = conn_with_admin(tmp_path)
+    assert not permissions.may(conn, 2, "gw-1", "ussd")
+    assert not permissions.may(conn, 2, "gw-1", "remote_screen")
+
+
+def test_an_agent_needs_the_line_granted(tmp_path):
+    conn = conn_with_admin(tmp_path)
+    permissions.set_grant(conn, 2, "gw-1", 1)
+    permissions.set_capability(conn, 2, "listen", True)
+    assert permissions.may(conn, 2, "gw-1", "listen")
+    assert not permissions.may(conn, 2, "gw-2", "listen")
+
+
+def test_a_capability_can_be_taken_back(tmp_path):
+    conn = conn_with_admin(tmp_path)
+    permissions.set_grant(conn, 2, "gw-1", 1)
+    permissions.set_capability(conn, 2, "listen", True)
+    permissions.set_capability(conn, 2, "listen", False)
+    assert not permissions.may(conn, 2, "gw-1", "listen")
+
+
+def test_the_visible_lines_are_the_granted_ones(tmp_path):
+    conn = conn_with_admin(tmp_path)
+    permissions.set_grant(conn, 2, "gw-1", 1)
+    assert permissions.visible_devices(conn, 2) == ["gw-1"]
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `python3 -m pytest tests/test_permissions.py -v`
+Expected: FAILED — `ModuleNotFoundError: No module named 'app.permissions'`.
+
+- [ ] **Step 3: Реализовать**
+
+```python
+CAPABILITIES = ("view", "call_log", "sms_read", "sms_send", "listen",
+                "ussd", "remote_screen", "manage")
+
+DEFAULT_AGENT_CAPABILITIES = ("view", "call_log", "sms_read", "sms_send", "listen")
+
+ADMIN_ONLY = ("ussd", "remote_screen", "manage")
+
+
+def is_admin(conn, user_id: int) -> bool:
+    row = conn.execute("SELECT role FROM users WHERE id = ?", (user_id,)).fetchone()
+    return bool(row and row["role"] == "admin")
+
+
+def has_line(conn, user_id: int, device_id: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM device_grants WHERE user_id = ? AND device_id = ?",
+        (user_id, device_id)).fetchone()
+    return row is not None
+
+
+def has_capability(conn, user_id: int, capability: str) -> bool:
+    row = conn.execute(
+        "SELECT allowed FROM user_capabilities WHERE user_id = ? AND capability = ?",
+        (user_id, capability)).fetchone()
+    if row is None:
+        return capability in DEFAULT_AGENT_CAPABILITIES
+    return bool(row["allowed"])
+
+
+def may(conn, user_id: int, device_id: str, capability: str) -> bool:
+    if capability not in CAPABILITIES:
+        return False
+    if is_admin(conn, user_id):
+        return True
+    if not has_line(conn, user_id, device_id):
+        return False
+    return has_capability(conn, user_id, capability)
+
+
+def visible_devices(conn, user_id: int) -> list[str]:
+    if is_admin(conn, user_id):
+        return [r["id"] for r in conn.execute("SELECT id FROM devices ORDER BY name")]
+    return [r["device_id"] for r in conn.execute(
+        "SELECT device_id FROM device_grants WHERE user_id = ? ORDER BY device_id",
+        (user_id,))]
+
+
+def set_capability(conn, user_id: int, capability: str, allowed: bool) -> None:
+    if capability not in CAPABILITIES:
+        raise ValueError(f"unknown capability {capability}")
+    conn.execute(
+        "INSERT INTO user_capabilities(user_id, capability, allowed)"
+        " VALUES(?,?,?) ON CONFLICT(user_id, capability)"
+        " DO UPDATE SET allowed = excluded.allowed",
+        (user_id, capability, 1 if allowed else 0))
+    conn.commit()
+
+
+def set_grant(conn, user_id: int, device_id: str, granted_by) -> None:
+    conn.execute(
+        "INSERT INTO device_grants(user_id, device_id, granted_at, granted_by)"
+        " VALUES(?,?,strftime('%s','now')*1000,?)"
+        " ON CONFLICT(user_id, device_id) DO UPDATE SET granted_at = excluded.granted_at",
+        (user_id, device_id, granted_by))
+    conn.commit()
+
+
+def revoke_grant(conn, user_id: int, device_id: str) -> None:
+    conn.execute(
+        "DELETE FROM device_grants WHERE user_id = ? AND device_id = ?",
+        (user_id, device_id))
+    conn.commit()
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `python3 -m pytest tests/test_permissions.py -v`
+Expected: 5 passed.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add . && git commit -m "feat: права — линии и функции по каждому агенту"
+```
+
+---
+
+### Task 12: API агента и шина команд
+
+**Files:**
+- Create: `~/Desktop/Minimax/fleet-console/app/agent_api.py`
+- Modify: `~/Desktop/Minimax/fleet-console/app/main.py` (подключить `agent_api.router`)
+- Test: `~/Desktop/Minimax/fleet-console/tests/test_agent_api.py`
+
+**Interfaces:**
+- Consumes: `app.hub.Hub` (создан в Task 9), `app.db`.
+- Produces (префикс `/agent`):
+  - `POST /agent/pair` — код привязки + секрет устройства; панель отвечает
+    `device_id` той линии, к которой относится код.
+  - `POST /agent/hello` — проверка секрета, обновление имени и версий.
+  - `POST /agent/status` — телеметрия, сохраняется в `device_status`.
+  - `GET /agent/poll?timeout=N` — long-poll за командой; если команды нет — пустой
+    ответ `204` (телефон тогда просто ждёт дальше).
+  - `POST /agent/result` — результат команды.
+  - `GET /agent/stream?channel=audio|screen` — байтовый поток (заглушка в этапе 1).
+
+  Устройство опознаётся по своему секрету: `Authorization: Bearer <secret>`,
+  панель ищет `sha256(secret)` в `devices.secret_hash`. Отдельного `device_id` в
+  заголовке не нужно — он приходит в теле ответа на `/agent/pair`.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```python
+import hashlib
+
+from app.main import create_app
+from app.db import connect, migrate
+from app.hub import Hub
+
+
+def make_client(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    return app, conn
+
+
+def test_a_device_pairs_with_a_code(tmp_path):
+    app, conn = make_client(tmp_path)
+    conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line','x')")
+    conn.execute("INSERT INTO pairing_codes(code, device_id, created_at, expires_at)"
+                 " VALUES('123456','gw-1',0,99999999999)")
+    conn.commit()
+    client = app.test_client()
+    # The phone does not send a device id: the panel owns the line identity.
+    response = client.post("/agent/pair", json={
+        "code": "123456", "device_secret": "s3cret",
+        "name": "Bandit-1001", "model": "Pixel 4a", "os": "13",
+        "app_version": "1.4.29"})
+    assert response.status_code == 200
+    assert response.get_json()["device_id"] == "gw-1"
+
+
+def test_a_wrong_code_is_refused(tmp_path):
+    app, conn = make_client(tmp_path)
+    client = app.test_client()
+    response = client.post("/agent/pair", json={
+        "code": "000000", "device_secret": "s"})
+    assert response.status_code == 400
+
+
+def test_the_status_needs_the_secret(tmp_path):
+    app, conn = make_client(tmp_path)
+    client = app.test_client()
+    assert client.post("/agent/status", json={"battery": 50}).status_code == 401
+
+
+def test_a_queued_command_is_handed_over(tmp_path):
+    app, conn = make_client(tmp_path)
+    conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line',?)",
+                 (hashlib.sha256(b"s3cret".encode()).hexdigest(),))
+    conn.commit()
+    app.state.hub.queue_command("gw-1", "listen_start", {})
+    client = app.test_client()
+    response = client.get("/agent/poll?timeout=1",
+                           headers={"Authorization": "Bearer s3cret"})
+    assert response.status_code == 200
+    assert response.get_json()["command"] == "listen_start"
+
+
+def test_the_status_is_stored(tmp_path):
+    app, conn = make_client(tmp_path)
+    conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line',?)",
+                 (hashlib.sha256(b"s3cret".encode()).hexdigest(),))
+    conn.commit()
+    client = app.test_client()
+    response = client.post("/agent/status", json={"battery": 50},
+                            headers={"Authorization": "Bearer s3cret"})
+    assert response.status_code == 200
+    row = conn.execute("SELECT payload FROM device_status WHERE device_id = 'gw-1'"
+                       ).fetchone()
+    assert row is not None
+    assert "50" in row["payload"]
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `python3 -m pytest tests/test_agent_api.py -v`
+Expected: FAILED — `ModuleNotFoundError: No module named 'app.main'`.
+
+- [ ] **Step 3: Реализовать шину и эндпойнты**
+
+Шина `Hub` уже создана в Task 9 — здесь добавляются эндпойнты, которые ею пользуются.
+
+`app/agent_api.py`:
+
+```python
+import hashlib
+import json
+import time
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import Response
+
+router = APIRouter()
+
+
+def _device_by_secret(request: Request) -> str:
+    """The device that sent this request, found by its secret."""
+    conn = request.app.state.db
+    header = request.headers.get("Authorization", "")
+    secret = header[7:] if header.startswith("Bearer ") else ""
+    if not secret:
+        raise HTTPException(status_code=401, detail="no secret")
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    row = conn.execute("SELECT id FROM devices WHERE secret_hash = ?",
+                       (digest,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=401, detail="unknown device")
+    return row["id"]
+
+
+@router.post("/agent/pair")
+async def pair(request: Request):
+    """Exchange a one-time code for the device secret."""
+    body = await request.json()
+    conn = request.app.state.db
+    code = str(body.get("code", ""))
+    row = conn.execute(
+        "SELECT device_id, expires_at, used_at FROM pairing_codes WHERE code = ?",
+        (code,)).fetchone()
+    now = int(time.time() * 1000)
+    if row is None or row["used_at"] or row["expires_at"] < now:
+        raise HTTPException(status_code=400, detail="bad or expired code")
+    secret = str(body.get("device_secret", ""))
+    if len(secret) < 16:
+        raise HTTPException(status_code=400, detail="bad secret")
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    conn.execute("UPDATE devices SET secret_hash = ?, paired_at = ? WHERE id = ?",
+                 (digest, now, row["device_id"]))
+    conn.execute("UPDATE pairing_codes SET used_at = ? WHERE code = ?", (now, code))
+    conn.commit()
+    return {"device_id": row["device_id"]}
+
+
+@router.post("/agent/hello")
+async def hello(request: Request):
+    conn = request.app.state.db
+    device_id = _device_by_secret(request)
+    body = await request.json()
+    conn.execute(
+        "UPDATE devices SET name = ?, model = ?, os_version = ?, app_version = ?,"
+        " last_seen_ms = ? WHERE id = ?",
+        (str(body.get("name", "")), str(body.get("model", "")),
+         str(body.get("os", "")), str(body.get("app_version", "")),
+         int(time.time() * 1000), device_id))
+    conn.commit()
+    return {"ok": True}
+
+
+@router.post("/agent/status")
+async def status(request: Request):
+    conn = request.app.state.db
+    device_id = _device_by_secret(request)
+    body = await request.json()
+    now = int(time.time() * 1000)
+    conn.execute(
+        "INSERT INTO device_status(device_id, payload, collected_at) VALUES(?,?,?)"
+        " ON CONFLICT(device_id) DO UPDATE SET payload = excluded.payload,"
+        " collected_at = excluded.collected_at",
+        (device_id, json.dumps(body), now))
+    conn.execute("UPDATE devices SET last_seen_ms = ? WHERE id = ?", (now, device_id))
+    conn.commit()
+    return {"ok": True}
+
+
+@router.get("/agent/poll")
+def poll(request: Request):
+    """Wait for a command.  Empty answer means: nothing to do."""
+    device_id = _device_by_secret(request)
+    timeout = min(float(request.query_params.get("timeout", 25)), 60)
+    command = request.app.state.hub.take_command(device_id, timeout)
+    if command is None:
+        return Response(status_code=204)
+    return command
+
+
+@router.post("/agent/result")
+async def result(request: Request):
+    device_id = _device_by_secret(request)
+    body = await request.json()
+    request.app.state.hub.put_result(device_id, body)
+    return {"ok": True}
+
+
+@router.get("/agent/stream")
+def stream(request: Request):
+    # Stage 1: the channel exists, the bytes arrive in stages 2 and 3.
+    return Response(status_code=501)
+```
+
+В `app/main.py`, в `create_app`:
+
+```python
+    from . import agent_api
+    app.include_router(agent_api.router)
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `python3 -m pytest tests/test_agent_api.py -v`
+Expected: 5 passed.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add . && git commit -m "feat: API агента и шина команд"
+```
+
+---
+
+### Task 13: API панели
+
+**Files:**
+- Create: `~/Desktop/Minimax/fleet-console/app/panel_api.py`
+- Modify: `~/Desktop/Minimax/fleet-console/app/main.py` (подключить `panel_api.router`)
+- Test: `~/Desktop/Minimax/fleet-console/tests/test_panel_api.py`
+
+**Interfaces:**
+- Consumes: `app.permissions`, `app.hub.Hub`, `app.auth.current_user`.
+- Produces (префикс `/api`):
+  - `GET /api/devices` — карточки доступных линий (JSON).
+  - `GET /api/devices/{id}` — одна линия.
+  - `GET /api/devices/{id}/journal?limit=100` — журнал (команда `journal` + результат).
+  - `POST /api/devices/{id}/sms` `{to, text}` — требует `sms_send`.
+  - `POST /api/devices/{id}/ussd` `{code}` — требует `ussd`.
+  - `POST /api/devices/{id}/listen` / `DELETE /api/devices/{id}/listen` — требует `listen`.
+  - `GET /events` — SSE: обновления карточек и результаты команд.
+
+  Порядок проверки в каждом эндпойнте: **сначала сессия** (иначе 401), потом
+  право на конкретную линию и функцию (иначе 403). Права проверяются на сервере
+  перед каждой командой — телефон новых прав не получает.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```python
+from app.db import connect, migrate
+from app.hub import Hub
+from app.main import create_app
+
+
+def _panel_client(tmp_path, user_id):
+    """A client signed in as the given user."""
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    client = app.test_client()
+    client.set_cookie("fleet-session", _session_for(app, user_id))
+    return app, conn, client
+
+
+def _world(conn):
+    """Two lines, an admin, an agent with a grant to the first line."""
+    conn.execute("INSERT INTO users(id, display_name, role, created_at)"
+                 " VALUES(1, 'Boss', 'admin', 0)")
+    conn.execute("INSERT INTO users(id, display_name, role, created_at)"
+                 " VALUES(2, 'Agent', 'agent', 0)")
+    conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','One','x')")
+    conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-2','Two','y')")
+    conn.execute("INSERT INTO device_grants(user_id, device_id, granted_at)"
+                 " VALUES(2, 'gw-1', 0)")
+    conn.commit()
+
+
+def test_an_agent_only_sees_the_lines_granted_to_them(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    response = client.get("/api/devices")
+    assert response.status_code == 200
+    assert [d["id"] for d in response.get_json()] == ["gw-1"]
+
+
+def test_anonymous_has_no_access(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    response = app.test_client().get("/api/devices")
+    assert response.status_code == 401
+
+
+def test_ussd_is_refused_for_an_agent(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    response = client.post("/api/devices/gw-1/ussd", json={"code": "*100#"})
+    assert response.status_code == 403
+
+
+def test_an_agent_cannot_touch_a_line_without_a_grant(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    response = client.post("/api/devices/gw-2/ussd", json={"code": "*100#"})
+    assert response.status_code == 403
+
+
+def test_ussd_is_allowed_for_an_admin(tmp_path, monkeypatch):
+    import app.panel_api
+    # No phone is answering here, so the wait must be short.
+    monkeypatch.setattr(app.panel_api, "RESULT_WAIT_SEC", 0.2)
+    app, conn, client = _panel_client(tmp_path, 1)
+    _world(conn)
+    response = client.post("/api/devices/gw-1/ussd", json={"code": "*100#"})
+    assert response.status_code == 200
+    assert response.get_json()["pending"] is True
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `python3 -m pytest tests/test_panel_api.py -v`
+Expected: FAILED — 404 или ModuleNotFoundError.
+
+- [ ] **Step 3: Реализовать**
+
+`app/panel_api.py`:
+
+```python
+"""The panel's own API: what the browser talks to."""
+
+import asyncio
+import json
+import time
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
+
+from . import permissions
+from .auth import current_user
+
+router = APIRouter()
+
+# How long an endpoint waits for the phone to answer a command.
+RESULT_WAIT_SEC = 10.0
+
+
+def _user_or_401(request: Request):
+    user = current_user(request)
+    if user is None:
+        raise HTTPException(status_code=401, detail="not signed in")
+    return user
+
+
+def _may_or_403(request: Request, device_id: str, capability: str):
+    """The signed-in user, if they may do this on this line."""
+    user = _user_or_401(request)
+    if not permissions.may(request.app.state.db, user["id"], device_id, capability):
+        raise HTTPException(status_code=403, detail="not allowed")
+    return user
+
+
+def _device_or_404(conn, device_id: str):
+    row = conn.execute("SELECT id, name FROM devices WHERE id = ?",
+                       (device_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="no such line")
+    return row
+
+
+def _run_command(request: Request, device_id: str, command: str, args: dict):
+    """Send a command to the phone and wait a little for the answer."""
+    hub = request.app.state.hub
+    hub.queue_command(device_id, command, args)
+    deadline = time.monotonic() + RESULT_WAIT_SEC
+    while time.monotonic() < deadline:
+        result = hub.take_result(device_id)
+        if result is not None:
+            return result
+        time.sleep(0.05)
+    # The phone is slow or offline: the command is already queued.
+    return {"ok": False, "pending": True}
+
+
+@router.get("/api/devices")
+def devices(request: Request):
+    user = _user_or_401(request)
+    conn = request.app.state.db
+    out = []
+    for device_id in permissions.visible_devices(conn, user["id"]):
+        device = _device_or_404(conn, device_id)
+        status = conn.execute(
+            "SELECT payload, collected_at FROM device_status WHERE device_id = ?",
+            (device_id,)).fetchone()
+        out.append({
+            "id": device["id"],
+            "name": device["name"],
+            "status": json.loads(status["payload"]) if status else None,
+            "collected_at": status["collected_at"] if status else 0,
+        })
+    return out
+
+
+@router.get("/api/devices/{device_id}")
+def device(request: Request, device_id: str):
+    _may_or_403(request, device_id, "view")
+    _device_or_404(request.app.state.db, device_id)
+    return {"id": device_id}
+
+
+@router.get("/api/devices/{device_id}/journal")
+def journal(request: Request, device_id: str):
+    _may_or_403(request, device_id, "call_log")
+    limit = min(int(request.query_params.get("limit", 100)), 500)
+    return _run_command(request, device_id, "journal", {"limit": limit})
+
+
+@router.post("/api/devices/{device_id}/sms")
+async def send_sms(request: Request, device_id: str):
+    _may_or_403(request, device_id, "sms_send")
+    body = await request.json()
+    to = str(body.get("to", "")).strip()
+    text = str(body.get("text", ""))
+    if not to:
+        raise HTTPException(status_code=400, detail="no recipient")
+    return _run_command(request, device_id, "send_sms", {"to": to, "text": text})
+
+
+@router.post("/api/devices/{device_id}/ussd")
+async def ussd(request: Request, device_id: str):
+    _may_or_403(request, device_id, "ussd")
+    body = await request.json()
+    code = str(body.get("code", "")).strip()
+    if not code:
+        raise HTTPException(status_code=400, detail="no code")
+    return _run_command(request, device_id, "ussd", {"code": code})
+
+
+@router.post("/api/devices/{device_id}/listen")
+def listen_start(request: Request, device_id: str):
+    _may_or_403(request, device_id, "listen")
+    return _run_command(request, device_id, "listen_start", {})
+
+
+@router.delete("/api/devices/{device_id}/listen")
+def listen_stop(request: Request, device_id: str):
+    _may_or_403(request, device_id, "listen")
+    return _run_command(request, device_id, "listen_stop", {})
+
+
+@router.get("/events")
+async def events(request: Request):
+    """Live updates for the dashboard."""
+    user = _user_or_401(request)
+    conn = request.app.state.db
+    allowed = permissions.visible_devices(conn, user["id"])
+
+    async def stream():
+        last = ""
+        while True:
+            if await request.is_disconnected():
+                break
+            rows = conn.execute(
+                "SELECT device_id, payload, collected_at FROM device_status"
+            ).fetchall()
+            chunk = json.dumps([
+                {"device_id": r["device_id"],
+                 "payload": json.loads(r["payload"]),
+                 "collected_at": r["collected_at"]}
+                for r in rows if r["device_id"] in allowed])
+            if chunk != last:
+                last = chunk
+                yield f"data: {chunk}\n\n"
+            await asyncio.sleep(2)
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+```
+
+В `app/main.py`, в `create_app`:
+
+```python
+    from . import panel_api
+    app.include_router(panel_api.router)
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `python3 -m pytest tests/test_panel_api.py -v`
+Expected: 5 passed.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add . && git commit -m "feat: API панели — карточки, журнал, SMS, USSD, прослушка"
+```
+
+---
+
+### Task 14: Карточки линий
+
+**Files:**
+- Create: `~/Desktop/Minimax/fleet-console/app/templates/index.html`
+- Create: `~/Desktop/Minimax/fleet-console/app/templates/base.html`
+- Create: `~/Desktop/Minimax/fleet-console/app/static/app.css`
+- Create: `~/Desktop/Minimax/fleet-console/app/static/app.js`
+- Test: `~/Desktop/Minimax/fleet-console/tests/test_pages.py`
+
+**Interfaces:**
+- Produces: `GET /` — дашборд (HTML).  Эндпойнт `GET /events` (SSE) реализован
+  в Task 13 — здесь только клиентская подписка на него.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```python
+from app.db import connect, migrate
+from app.hub import Hub
+from app.main import create_app
+from app import permissions
+
+
+def test_the_dashboard_shows_a_card_per_line(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    _agent(conn, 2)
+    _device(conn, "gw-1", "Bandit-1001")
+    permissions.set_grant(conn, 2, "gw-1", 1)
+    conn.execute("INSERT INTO device_status(device_id, payload, collected_at)"
+                 " VALUES('gw-1','{\"battery\":63,"
+                 "\"sims\":[{\"carrier\":\"Beeline\"}]}',1)")
+    conn.commit()
+    client = app.test_client()
+    client.set_cookie("fleet-session", _session_for(app, 2))
+    response = client.get("/")
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert "Bandit-1001" in body
+    assert "Beeline" in body
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `python3 -m pytest tests/test_pages.py -v`
+Expected: FAILED — 404 или нет шаблона.
+
+- [ ] **Step 3: Реализовать**
+
+`base.html` — общая рамка, тёмная тема, подключение HTMX с локальной копии
+(`app/static/htmx.min.js`, положенная в репозиторий), `app.css` — сетка
+карточек, зелёная/серая точка SIP, «нет активной SIM» красной рамкой.
+
+`index.html` — сетка карточек; каждая карточка показывает: имя, модель, ОС,
+версию приложения, заряд, чипы SIM (оператор, номер, уровень), точку SIP,
+«N с назад», меню `⋯` с пунктами, разрешёнными текущему пользователю.
+
+`app/static/app.js` — подписка на `/events` через `EventSource`, обновление
+карточек по `device_id`, относительное время «N с назад» пересчитывается на
+стороне браузера раз в 30 секунд.
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `python3 -m pytest tests/test_pages.py -v`
+Expected: 1 passed.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add . && git commit -m "feat: дашборд карточек линий"
+```
+
+---
+
+### Task 15: Страница линии: журнал, SMS, USSD
+
+**Files:**
+- Create: `~/Desktop/Minimax/fleet-console/app/templates/device.html`
+- Modify: `~/Desktop/Minimax/fleet-console/app/panel_api.py`
+- Test: `~/Desktop/Minimax/fleet-console/tests/test_device_page.py`
+
+**Interfaces:**
+- Produces: `GET /devices/{id}` — страница линии.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```python
+from app.db import connect, migrate
+from app.hub import Hub
+from app.main import create_app
+from app import permissions
+
+
+def test_the_device_page_lists_the_journal(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    _agent(conn, 2)
+    _device(conn, "gw-1", "Bandit-1001")
+    permissions.set_grant(conn, 2, "gw-1", 1)
+    conn.commit()
+    client = app.test_client()
+    client.set_cookie("fleet-session", _session_for(app, 2))
+    response = client.get("/devices/gw-1")
+    assert response.status_code == 200
+    assert "Журнал" in response.get_data(as_text=True)
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `python3 -m pytest tests/test_device_page.py -v`
+Expected: FAILED — 404.
+
+- [ ] **Step 3: Реализовать**
+
+Страница: телеметрия сверху, форма отправки SMS (номер + текст), поле USSD
+(только для админа — иначе не рендерится вовсе), таблица журнала (звонки и
+SMS, направление, номер, длительность/текст, время).
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `python3 -m pytest tests/test_device_page.py -v`
+Expected: 1 passed.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add . && git commit -m "feat: страница линии — журнал, SMS, USSD"
+```
+
+---
+
+### Task 16: Админка — агенты, линии, функции, привязки
+
+**Files:**
+- Create: `~/Desktop/Minimax/fleet-console/app/templates/admin.html`
+- Create: `~/Desktop/Minimax/fleet-console/app/admin_api.py`
+- Modify: `~/Desktop/Minimax/fleet-console/app/main.py` (подключить `admin_api.router`)
+- Test: `~/Desktop/Minimax/fleet-console/tests/test_admin_api.py`
+
+**Interfaces:**
+- Produces (префикс `/admin`, только для админа):
+  - `GET /admin` — страница.
+  - `POST /admin/users` `{display_name}` — создать агента.
+  - `POST /admin/users/{id}/grants` `{device_ids: [...]}` — выдать линии.
+  - `POST /admin/users/{id}/capabilities` `{capability, allowed}` — забрать/дать функцию.
+  - `POST /admin/telegram/link` `{telegram_id, user_id}` — привязать Telegram к агенту.
+  - `GET /admin/pending` — ожидающие привязки.
+  - `POST /admin/devices` `{name}` — создать линию и получить код привязки.
+  - `GET /admin/audit` — журнал действий.
+
+- [ ] **Step 1: Написать падающий тест**
+
+```python
+from app.db import connect, migrate
+from app.hub import Hub
+from app.main import create_app
+from app import permissions
+
+
+def _admin_client(tmp_path, user_id):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    client = app.test_client()
+    client.set_cookie("fleet-session", _session_for(app, user_id))
+    return app, conn, client
+
+
+def test_an_agent_cannot_reach_the_administration(tmp_path):
+    app, conn, client = _admin_client(tmp_path, 2)
+    _agent(conn, 2)
+    conn.commit()
+    assert client.get("/admin").status_code == 403
+
+
+def test_the_administrator_can_take_a_function_back(tmp_path):
+    app, conn, client = _admin_client(tmp_path, 1)
+    _agent(conn, 1, role="admin")
+    _agent(conn, 2)
+    _device(conn, "gw-1")
+    permissions.set_grant(conn, 2, "gw-1", 1)
+    permissions.set_capability(conn, 2, "listen", True)
+    conn.commit()
+    assert permissions.may(conn, 2, "gw-1", "listen")
+    response = client.post("/admin/users/2/capabilities",
+                           json={"capability": "listen", "allowed": False})
+    assert response.status_code == 200
+    assert not permissions.may(conn, 2, "gw-1", "listen")
+
+
+def test_a_pairing_code_is_issued_for_a_new_line(tmp_path):
+    app, conn, client = _admin_client(tmp_path, 1)
+    _agent(conn, 1, role="admin")
+    conn.commit()
+    response = client.post("/admin/devices", json={"name": "Bandit-1002"})
+    assert response.status_code == 200
+    assert len(response.get_json()["code"]) == 6
+```
+
+- [ ] **Step 2: Убедиться, что тест падает**
+
+Run: `python3 -m pytest tests/test_admin_api.py -v`
+Expected: FAILED — 404 или ModuleNotFoundError.
+
+- [ ] **Step 3: Реализовать**
+
+Каждый эндпойнт сначала спрашивает сессию (`current_user`), потом проверяет
+`permissions.is_admin(conn, user_id)` и отвечает 403 иначе.
+
+`POST /admin/devices` заводит линию: **идентификатор назначает панель**
+(`"gw-" + 6 случайных hex`), в `devices` появляется строка с пустым
+`secret_hash`, и выдаётся код привязки — шесть цифр, `expires_at` = now + 10 минут,
+одноразовый (в `pairing_codes`). Телефон по этому коду получает `device_id` линии
+и свой секрет — см. Task 12.
+
+Каждое изменение (выдача прав, привязка Telegram, создание линии) пишется
+в `audit_log`: `at_ms`, `user_id`, `telegram_id`, `action`, `device_id`, `detail`.
+
+В `app/main.py`, в `create_app`:
+
+```python
+    from . import admin_api
+    app.include_router(admin_api.router)
+```
+
+- [ ] **Step 4: Убедиться, что тест проходит**
+
+Run: `python3 -m pytest tests/test_admin_api.py -v`
+Expected: 3 passed.
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add . && git commit -m "feat: админка — агенты, линии, функции, привязки, коды"
+```
+
+---
+
+### Task 17: Развёртывание
+
+**Files:**
+- Create: `~/Desktop/Minimax/fleet-console/deploy/Dockerfile`
+- Create: `~/Desktop/Minimax/fleet-console/deploy/docker-compose.yml`
+- Create: `~/Desktop/Minimax/fleet-console/deploy/Caddyfile`
+- Create: `~/Desktop/Minimax/fleet-console/deploy/fail2ban/filter.conf`
+- Create: `~/Desktop/Minimax/fleet-console/deploy/fail2ban/jail.conf`
+- Create: `~/Desktop/Minimax/fleet-console/README.md`
+
+**Interfaces:**
+- Produces: `docker compose up -d` на VPS; домен с TLS от Caddy; fail2ban на
+  хосте, смотрящий в логи Caddy.
+
+- [ ] **Step 1: Написать инструкцию развёртывания в README**
+
+```markdown
+# Панель парка шлюзов
+
+## На VPS
+
+1. `cp deploy/docker-compose.yml /opt/fleet/` и `docker compose up -d`
+2. `.env`: `FLEET_BOT_TOKEN`, `FLEET_SECRET_KEY`, `FLEET_BOOTSTRAP_TELEGRAM_ID`,
+   `FLEET_BASE_URL=https://<домен>`
+3. DNS: A-запись домена на IP сервера. Caddy сам берёт сертификат.
+4. fail2ban: `cp deploy/fail2ban/*.conf /etc/fail2ban/filter.d/ && cp deploy/fail2ban/jail.conf /etc/fail2ban/jail.d/ && systemctl reload fail2ban`
+5. Бэкап: `sqlite3 data/fleet.db ".backup /var/backups/fleet-$(date +%F).db"`
+
+## На телефоне
+
+Settings → Fleet panel → адрес панели → код привязки из админки → Pair.
+```
+
+- [ ] **Step 2: Проверить, что compose собирается**
+
+Run: `cd ~/Desktop/Minimax/fleet-console && docker compose -f deploy/docker-compose.yml config`
+Expected: конфигурация читается без ошибок.
+
+- [ ] **Step 3: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add . && git commit -m "feat: развёртывание — Docker, Caddy, fail2ban, инструкция"
+```
+
+---
+
+### Task 18: Сквозная проверка на телефоне
+
+**Files:**
+- Modify: `docs/VOICE_BRIDGE.md` (раздел о панели)
+
+**Interfaces:**
+- Produces: раздел «Панель парка» в документации.
+
+- [ ] **Step 1: Собрать и поставить приложение**
+
+```bash
+cd ~/Desktop/Minimax/gsm2sip
+export JAVA_HOME=/opt/homebrew/opt/openjdk@17
+export ANDROID_HOME="$HOME/Library/Android/sdk"; export PATH="$JAVA_HOME/bin:$PATH"
+rm -rf app/build/intermediates/dex app/build/intermediates/project_dex_archive
+./gradlew testDebugUnitTest assembleRelease --no-daemon
+SKIP_INSTALL=1 ./build.sh release
+```
+
+Ожидание: все тесты зелёные, APK собран.
+
+- [ ] **Step 2: Поднять панель локально и проверить вручную**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+FLEET_BOT_TOKEN=test FLEET_SECRET_KEY=dev-secret FLEET_BOOTSTRAP_TELEGRAM_ID=1 \
+  FLEET_BOT_NAME=fleet_test_bot uvicorn app.main:create_app --factory --port 8080
+```
+
+Проверить: `/login` отдаёт страницу, `/` требует входа, `POST /auth/telegram`
+с корректной подписью пускает в панель.
+
+- [ ] **Step 3: Проверить на телефоне**
+
+На Cubot: установить APK, открыть Settings → Fleet panel, вписать адрес панели,
+взять код привязки в админке, нажать Pair. Через минуту карточка линии должна
+появиться на дашборде: имя, заряд, SIM, SIP-точка.
+
+- [ ] **Step 4: Документация**
+
+В `docs/VOICE_BRIDGE.md` добавить раздел «Панель парка шлюзов»: что это, как
+привязать телефон, как выдать доступ агенту, как забрать функцию, как
+послушать разговор (этап 2).
+
+- [ ] **Step 5: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/gsm2sip
+git add docs/VOICE_BRIDGE.md
+git commit -m "docs: панель парка шлюзов"
+```
+
+---
+
+## Что дальше
+
+Этапы 2 и 3 — отдельные планы, каждый со своим документом в
+`docs/superpowers/plans/`: их код опирается на готовые интерфейсы агента
+(`FleetCommand.ListenStart`, `FleetCommand.CaptureFrame`, поток `channel=audio`
+и `channel=screen`), которые появляются в Task 8 и Task 12 этого плана.
+
+* **Этап 2 — прослушка.** Агент отдаёт копию аудио вниз (микс «GSM-downlink +
+голос SIP-агента»), µ-law 8 кГц; панель раздаёт это в браузер через SSE.
+* **Этап 3 — удалённый экран.** Агент снимает кадр (`screencap` → JPEG) и
+  выполняет команды ввода (`input tap/swipe/text`); доступно только админу.
