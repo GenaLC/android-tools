@@ -1493,6 +1493,12 @@ object FleetNetwork {
 
 `TelemetryCollector` — тонкий слой над платформой: `BatteryManager.getIntProperty(BATTERY_PROPERTY_CAPACITY)` и `isCharging` из `ACTION_BATTERY_CHANGED`; SIM — `SubscriptionManager.getActiveSubscriptionInfoList()` (оператор, номер, `simSlotIndex`, `subscriptionId`), уровень — `CellInfo` через `TelephonyManager.createForSubscriptionId(subId).cellInfo` (берётся `dbm` у `CellInfoLte`/`CellInfoWcdma`/`CellInfoGsm`/`CellInfoNr`).
 
+Три требования, которых нет в коде выше, но без которых карточка линии врёт:
+
+- **Нет сервиса — `dbm = null` и `networkType` = «нет сети».** `FleetStatusJson.signalLabel` выводит «нет сети» только из `dbm == null` (Task 2), поэтому при `hasService = false` слово сигнала на карточке появиться не должно.
+- **Платформа может отказать.** Любой вызов (`getActiveSubscriptionInfoList`, `cellInfo`, `getNumber`) может бросить `SecurityException` или вернуть `null`/пустой список — коллектор обязан деградировать (пустой список, `dbm = null`), а не падать: агент работает в фоновом потоке, и падение убьёт его.
+- **`CellInfoNr` существует только с API 29**, а `minSdk` — 24: обращение к классу на более старом устройстве требует проверки `Build.VERSION.SDK_INT`.
+
 `TelemetrySource.kt` — интерфейс выше, без платформенных импортов:
 
 ```kotlin
@@ -1525,7 +1531,8 @@ Expected: BUILD SUCCESSFUL.
 - [ ] **Step 5: Закоммитить**
 
 ```bash
-git add app/src/main/java/com/callagent/gateway/fleet/
+git add app/src/main/java/com/callagent/gateway/fleet/ \
+        app/src/test/java/com/callagent/gateway/fleet/NetworkTypeTest.kt
 git commit -m "feat(fleet): сбор телеметрии — заряд, SIM, сеть"
 ```
 
@@ -1575,7 +1582,9 @@ git commit -m "feat(fleet): сбор телеметрии — заряд, SIM, �
 - [ ] **Step 1: Написать падающий тест**
 
 Ключевое свойство — изоляция: исключение внутри агента не должно его убить и
-не должно влиять на хост.
+не должно влиять на хост. При `client == null` метод `tick()` выходит раньше,
+чем обращается к хосту, поэтому изоляция проверяется через `handle()` —
+четвёртый тест ниже.
 
 ```kotlin
 package com.callagent.gateway.fleet
@@ -1633,6 +1642,18 @@ class FleetAgentTest {
         agent.stop()
         agent.tick()
         assertTrue(!agent.running)
+    }
+
+    @Test
+    fun `a failing host cannot take the agent down`() {
+        val agent = FleetAgent.withoutNetwork(BrokenTelemetry(), BrokenHost())
+        agent.start()
+        // send_sms is the command the agent hands to the host, and the host
+        // throws: handle() has to swallow it, so nothing escapes and the
+        // agent stays alive.
+        agent.handle("""{"command":"send_sms","args":{"to":"+79001234567","text":"hi"}}""")
+        assertTrue(agent.running)
+        agent.stop()
     }
 }
 ```
@@ -1805,7 +1826,7 @@ class FleetAgent(
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `./gradlew testDebugUnitTest --tests '*FleetAgentTest*' --no-daemon`
-Expected: BUILD SUCCESSFUL, 3 теста зелёные.
+Expected: BUILD SUCCESSFUL, 4 теста зелёные.
 
 - [ ] **Step 5: Подключить агента к сервису**
 
@@ -1837,13 +1858,16 @@ Expected: BUILD SUCCESSFUL, 3 теста зелёные.
     в одном списке, отдельная история SMS не нужна;
   - `sendSms(to, text)` → `SmsOutbox.add(this, OutboundSms(SmsStore.newId(), to, text, subId))` + `dispatchOutbox()`;
   - `sendUssd(code)` → `GsmCallManager.sendUssd(this, code, subId) { response, failure -> … }` с ответом через `CountDownLatch` (таймаут 10 с).
+  - `subId` в обоих случаях — `resolveSubscription(null, null)`: тот же выбор линии, что у исходящих SMS сервиса; второй способ выбора линии не заводить.
+  - В `GatewayService` уже есть приватный `sendUssd(rawCode: String, subscriptionId: Int)` — он вещает результат и к `FleetHost` отношения не имеет: не переименовывать и не удалять (сигнатуры разные, это перегрузка).
 - в `onDestroy` — `fleetAgent?.stop()`.
 
 - [ ] **Step 6: Закоммитить**
 
 ```bash
 git add app/src/main/java/com/callagent/gateway/fleet/ \
-        app/src/main/java/com/callagent/gateway/service/GatewayService.kt
+        app/src/main/java/com/callagent/gateway/service/GatewayService.kt \
+        app/src/test/java/com/callagent/gateway/fleet/FleetAgentTest.kt
 git commit -m "feat(fleet): агент телеметрии в сервисе шлюза"
 ```
 
