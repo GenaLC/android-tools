@@ -16,7 +16,7 @@ import javax.net.ssl.HttpsURLConnection
  */
 class FleetClient(
     private val baseUrl: String,
-    private val deviceId: String,
+    private var deviceId: String,
     private val deviceSecret: String,
     private val trust: SipTrust? = null
 ) {
@@ -35,13 +35,19 @@ class FleetClient(
         // The device id is not sent: the panel owns the line identity and
         // answers with it.  Every value goes through JSONObject.quote — the
         // name is typed by a human and may contain a quote or a newline.
+        // The Authorization header goes out with this request as well: the
+        // panel does not check it on /agent/pair, the device is recognised by
+        // the secret in the body.
         val body = """{"code":${JSONObject.quote(code)},""" +
             """"device_secret":${JSONObject.quote(deviceSecret)},""" +
             """"name":${JSONObject.quote(name)},"model":${JSONObject.quote(model)},""" +
             """"os":${JSONObject.quote(os)},"app_version":${JSONObject.quote(appVersion)}}"""
-        val response = post("/agent/pair", body, authenticate = false)
+        val response = postOrThrow("/agent/pair", body)
         val id = extract(response, "device_id")
         if (id.isEmpty()) throw IllegalStateException("the panel did not assign a device")
+        // The client keeps the id it was given: every later call has to
+        // carry it, and the caller does not have to build a new client.
+        deviceId = id
         return id
     }
 
@@ -84,7 +90,7 @@ class FleetClient(
 
     fun close() {}
 
-    private fun post(path: String, body: String, authenticate: Boolean = true): String {
+    private fun post(path: String, body: String): String {
         val connection = open(path, timeoutMs) ?: return ""
         return try {
             connection.doOutput = true
@@ -96,6 +102,50 @@ class FleetClient(
         } finally {
             connection.disconnect()
         }
+    }
+
+    /**
+     * A post whose refusal carries the panel's own reason.
+     *
+     * The error body is read from the error stream — on a status of 400 or
+     * more the input stream throws, so the reason would be lost otherwise —
+     * and the panel says why: the "detail" field it uses, or "error", or the
+     * body itself when it has neither.
+     */
+    private fun postOrThrow(path: String, body: String): String {
+        val connection = open(path, timeoutMs) ?: return ""
+        return try {
+            connection.doOutput = true
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            if (connection.responseCode in 200..299) {
+                connection.inputStream.bufferedReader().readText()
+            } else {
+                throw IllegalStateException(reasonOf(connection))
+            }
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            ""
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** The panel's own words: its "detail" field, its "error" field, or the body. */
+    private fun reasonOf(connection: HttpURLConnection): String {
+        val body = try {
+            connection.errorStream?.bufferedReader()?.readText()?.trim().orEmpty()
+        } catch (e: Exception) {
+            ""
+        }
+        if (body.isEmpty()) {
+            return "the panel refused the request (HTTP ${connection.responseCode})"
+        }
+        val detail = extract(body, "detail")
+        if (detail.isNotEmpty()) return detail
+        val error = extract(body, "error")
+        if (error.isNotEmpty()) return error
+        return body
     }
 
     private fun open(path: String, readTimeoutMs: Int): HttpURLConnection? = try {

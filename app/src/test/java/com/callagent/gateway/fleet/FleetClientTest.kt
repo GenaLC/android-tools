@@ -3,6 +3,7 @@ package com.callagent.gateway.fleet
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -74,6 +75,25 @@ class FleetClientTest {
         statusResponse = """{"command":"listen_start"}"""
         assertEquals("""{"command":"listen_start"}""", client().pollCommand(1000))
         assertEquals("/agent/poll", lastPath)
+    }
+
+    @Test
+    fun `a pairing answer fills in the device id`() {
+        statusResponse = """{"device_id":"gw-1"}"""
+        val client = client()
+        assertEquals("gw-1", client.pair("123456", "Bandit-1001", "Pixel 4a", "13", "1.4.29"))
+        assertTrue(client.hello("Bandit-1001", "Pixel 4a", "13", "1.4.29"))
+        assertTrue(lastBody.contains("\"device_id\":\"gw-1\""))
+    }
+
+    @Test
+    fun `a refused pairing carries the panel's reason`() {
+        statusCode = 400
+        statusResponse = """{"detail":"bad or expired code"}"""
+        val thrown = assertThrows(IllegalStateException::class.java) {
+            client().pair("123456", "Bandit-1001", "Pixel 4a", "13", "1.4.29")
+        }
+        assertTrue(thrown.message!!.contains("bad or expired code"))
     }
 
     /**
@@ -161,10 +181,15 @@ class FleetClientTest {
                 )
                 out.write(payload)
             } else {
+                // A refusal keeps its own code and its own body: the client
+                // has to be able to read the panel's reason from it.
+                val reason = if (statusCode == 400) "Bad Request" else "Internal Server Error"
                 out.write(
-                    ("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n" +
-                        "Connection: close\r\n\r\n").toByteArray(Charsets.UTF_8)
+                    ("HTTP/1.1 $statusCode $reason\r\nContent-Type: application/json\r\n" +
+                        "Content-Length: ${payload.size}\r\nConnection: close\r\n\r\n")
+                        .toByteArray(Charsets.UTF_8)
                 )
+                out.write(payload)
             }
             out.flush()
         }
