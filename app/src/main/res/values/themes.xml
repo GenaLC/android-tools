@@ -53,4 +53,21 @@
         <item name="android:padding">12dp</item>
         <item name="android:layout_marginTop">4dp</item>
     </style>
+
+    <!-- Fleet row: the pair button next to its checkbox -->
+    <style name="CfgRow">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:orientation">horizontal</item>
+        <item name="android:layout_marginTop">8dp</item>
+    </style>
+
+    <!-- Small status line under the settings fields -->
+    <style name="CfgHint">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:textColor">@color/text_hint</item>
+        <item name="android:layout_marginTop">4dp</item>
+    </style>
 </resources>

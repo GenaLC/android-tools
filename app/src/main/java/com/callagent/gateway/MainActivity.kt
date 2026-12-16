@@ -60,6 +60,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.callagent.gateway.config.OwnNumberSettings
+import com.callagent.gateway.fleet.FleetClient
+import com.callagent.gateway.fleet.FleetConfig
+import com.callagent.gateway.fleet.FleetSettings
 import com.callagent.gateway.service.CallLogEntry
 import com.callagent.gateway.service.CallLogStore
 import com.callagent.gateway.sip.SipCaStore
@@ -926,7 +929,75 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(bar: SeekBar) {}
         })
 
+        // Fleet: the panel this device belongs to.  The fields show what the
+        // last pairing stored, so the admin sees the state of the device
+        // instead of an empty form.  The pairing code is not stored: it is
+        // one-time, and the field is left for the next pairing.
+        val fleet = FleetSettings.load(this)
+        findViewById<EditText>(R.id.etFleetUrl).setText(fleet.serverUrl)
+        findViewById<EditText>(R.id.etFleetName).setText(fleet.deviceName)
+        findViewById<CheckBox>(R.id.cbFleetEnabled).isChecked = fleet.enabled
+        findViewById<TextView>(R.id.tvFleetState).text =
+            if (fleet.paired) "Paired: ${fleet.deviceId}" else "Not paired"
+        findViewById<Button>(R.id.btnFleetPair).setOnClickListener { pairWithPanel() }
+
         switchTab("config")
+    }
+
+    /**
+     * Pair the device with the panel.
+     *
+     * The request goes out on its own thread: it waits for the panel, and the
+     * screen must not freeze while it does.  Everything that touches a view
+     * is posted back to the main thread.
+     *
+     * Nothing is stored unless the panel answered with a device id: a refused
+     * pairing leaves the device exactly as it was.
+     */
+    private fun pairWithPanel() {
+        val rawUrl = findViewById<EditText>(R.id.etFleetUrl).text.toString().trim()
+        val name = findViewById<EditText>(R.id.etFleetName).text.toString().trim()
+        val code = findViewById<EditText>(R.id.etFleetPairCode).text.toString().trim()
+        if (!FleetSettings.isReady(rawUrl, code)) {
+            Toast.makeText(this, fleetProblem(rawUrl, code), Toast.LENGTH_LONG).show()
+            return
+        }
+        // The address is stored and used in its normalised form: the client
+        // has to be able to open it, and a bare host is not a URL.
+        val url = FleetConfig.normalizeServerUrl(rawUrl) ?: return
+        val button = findViewById<Button>(R.id.btnFleetPair)
+        button.isEnabled = false
+        Thread {
+            try {
+                val secret = FleetConfig.newDeviceSecret()
+                val client = FleetClient(url, "", secret, SipTrustProvider.current(this))
+                val deviceId = client.pair(
+                    code, name, Build.MODEL, Build.VERSION.RELEASE, BuildConfig.VERSION_NAME
+                )
+                FleetSettings.save(this, url, deviceId, secret, name, enabled = true)
+                runOnUiThread {
+                    button.isEnabled = true
+                    findViewById<CheckBox>(R.id.cbFleetEnabled).isChecked = true
+                    findViewById<TextView>(R.id.tvFleetState).text = "Paired: $deviceId"
+                    Toast.makeText(this, "Paired with the panel", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                // The panel's own reason travels in the message of the
+                // exception; the state line is left as it was, because
+                // nothing was paired.
+                runOnUiThread {
+                    button.isEnabled = true
+                    Toast.makeText(this, e.message ?: "The panel did not answer", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    /** Why the pairing was not even attempted: the address or the code is wrong. */
+    private fun fleetProblem(url: String, code: String): String = when {
+        FleetConfig.normalizeServerUrl(url) == null -> "The panel address is not a valid address"
+        !FleetConfig.isValidPairingCode(code) -> "The pairing code must be six digits"
+        else -> "The panel address and the pairing code are needed to pair"
     }
 
     /**

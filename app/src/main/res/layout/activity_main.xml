@@ -672,6 +672,23 @@
                             android:textColor="@color/text_hint"
                             android:paddingTop="6dp" />
 
+                        <TextView style="@style/CfgLabel" android:text="Fleet panel" />
+                        <EditText android:id="@+id/etFleetUrl" style="@style/CfgField"
+                            android:hint="fleet.example.com" android:inputType="textUri"
+                            android:importantForAutofill="no" />
+                        <EditText android:id="@+id/etFleetName" style="@style/CfgField"
+                            android:hint="Device name, e.g. Bandit-1001" android:inputType="text"
+                            android:importantForAutofill="no" />
+                        <EditText android:id="@+id/etFleetPairCode" style="@style/CfgField"
+                            android:hint="Pairing code from the panel" android:inputType="number"
+                            android:importantForAutofill="no" />
+                        <LinearLayout style="@style/CfgRow">
+                            <Button android:id="@+id/btnFleetPair" android:text="Pair with the panel" />
+                            <CheckBox android:id="@+id/cbFleetEnabled" android:text="Report to the panel" />
+                        </LinearLayout>
+                        <TextView android:id="@+id/tvFleetState" style="@style/CfgHint"
+                            android:text="Not paired" />
+
                         <TextView style="@style/CfgLabel" android:text="Audio Codec" />
 
                         <RadioGroup
