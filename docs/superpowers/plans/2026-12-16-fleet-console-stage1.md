@@ -36,6 +36,7 @@
 | `link_identity` делал `UPDATE` по несуществующей строке | заменён на `INSERT ... ON CONFLICT DO UPDATE` (Task 10) |
 | `make_client(tmp_path, monkeypatch)` вызывался без `monkeypatch` | подпись приведена в соответствие (Task 12) |
 | `args` приходили объектом, а читались строкой | `obj.optJSONObject("args")` (Task 8) |
+| `decodeChunks` не отличал «ждём данных» от «поток рассинхронизирован» и не говорил, сколько байт прочитано — потерянный байт навсегда останавливал разбор | по решению заказчика: `DecodeResult(chunks, consumed, error)` + тесты на стороне декодера (Task 1) |
 
 ---
 
@@ -107,7 +108,12 @@ git commit -m "test(fleet): настоящий org.json в unit-тестах"
 - Test: `app/src/test/java/com/callagent/gateway/fleet/FleetProtocolTest.kt`
 
 **Interfaces:**
-- Produces: `FleetProtocol.encodeChunk(type: Int, payload: ByteArray): ByteArray`, `FleetProtocol.decodeChunks(buffer: ByteArray): List<FleetProtocol.Chunk>`, `FleetProtocol.Chunk(type: Int, payload: ByteArray)`, константы `CHUNK_AUDIO = 1`, `CHUNK_FRAME = 2`, `MAX_PAYLOAD = 1 shl 20`.
+- Produces: `FleetProtocol.encodeChunk(type: Int, payload: ByteArray): ByteArray`, `FleetProtocol.decodeChunks(buffer: ByteArray): FleetProtocol.DecodeResult`, `FleetProtocol.DecodeResult(chunks: List<Chunk>, consumed: Int, error: String?)`, `FleetProtocol.Chunk(type: Int, payload: ByteArray)`, константы `CHUNK_AUDIO = 1`, `CHUNK_FRAME = 2`, `MAX_PAYLOAD = 1 shl 20`.
+
+  `DecodeResult.consumed` — сколько байт буфера разобрано; остаток читатель
+  оставляет на следующий вызов. `DecodeResult.error` — `null`, пока поток цел;
+  непустая строка означает, что длина в кадре невозможна, то есть поток
+  рассинхронизирован и ждать следующих байтов бессмысленно.
 
 - [ ] **Step 1: Написать падающий тест**
 
@@ -118,6 +124,8 @@ package com.callagent.gateway.fleet
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -127,33 +135,95 @@ class FleetProtocolTest {
     fun `a chunk round-trips through the wire format`() {
         val payload = byteArrayOf(1, 2, 3, 4, 5)
         val encoded = FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, payload)
-        val chunks = FleetProtocol.decodeChunks(encoded)
-        assertEquals(1, chunks.size)
-        assertEquals(FleetProtocol.CHUNK_AUDIO, chunks[0].type)
-        assertArrayEquals(payload, chunks[0].payload)
+        val result = FleetProtocol.decodeChunks(encoded)
+        assertEquals(1, result.chunks.size)
+        assertEquals(FleetProtocol.CHUNK_AUDIO, result.chunks[0].type)
+        assertArrayEquals(payload, result.chunks[0].payload)
+        assertNull(result.error)
     }
 
     @Test
     fun `several chunks in one buffer are all decoded`() {
         val buffer = FleetProtocol.encodeChunk(FleetProtocol.CHUNK_FRAME, byteArrayOf(9)) +
             FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, byteArrayOf(8, 7))
-        val chunks = FleetProtocol.decodeChunks(buffer)
-        assertEquals(2, chunks.size)
-        assertEquals(FleetProtocol.CHUNK_FRAME, chunks[0].type)
-        assertEquals(FleetProtocol.CHUNK_AUDIO, chunks[1].type)
+        val result = FleetProtocol.decodeChunks(buffer)
+        assertEquals(2, result.chunks.size)
+        assertEquals(FleetProtocol.CHUNK_FRAME, result.chunks[0].type)
+        assertEquals(FleetProtocol.CHUNK_AUDIO, result.chunks[1].type)
+        assertEquals(buffer.size, result.consumed)
+        assertNull(result.error)
     }
 
     @Test
     fun `an incomplete chunk is not decoded`() {
         val full = FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, ByteArray(10) { 1 })
-        val chunks = FleetProtocol.decodeChunks(full.copyOf(full.size - 3))
-        assertTrue(chunks.isEmpty())
+        val result = FleetProtocol.decodeChunks(full.copyOf(full.size - 3))
+        assertTrue(result.chunks.isEmpty())
+        assertEquals(0, result.consumed)
+        assertNull(result.error)
     }
 
     @Test
     fun `a payload longer than the limit is refused`() {
         val tooBig = ByteArray(FleetProtocol.MAX_PAYLOAD + 1)
         assertTrue(FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, tooBig).isEmpty())
+    }
+
+    @Test
+    fun `the decoder says how many bytes it took`() {
+        val first = FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, byteArrayOf(1, 2))
+        val second = FleetProtocol.encodeChunk(FleetProtocol.CHUNK_FRAME, byteArrayOf(3))
+        val result = FleetProtocol.decodeChunks(first + second)
+        assertEquals(2, result.chunks.size)
+        assertEquals(first.size + second.size, result.consumed)
+        assertNull(result.error)
+    }
+
+    @Test
+    fun `a trailing partial chunk is left for the next read`() {
+        val whole = FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, byteArrayOf(1, 2, 3))
+        val result = FleetProtocol.decodeChunks(whole + byteArrayOf(9, 9))
+        assertEquals(1, result.chunks.size)
+        assertEquals(whole.size, result.consumed)
+        assertNull(result.error)
+    }
+
+    @Test
+    fun `an impossible length is a protocol error and not a wait`() {
+        // Type, then a length of 0x00200001 — one byte past the limit.
+        val broken = byteArrayOf(1, 0, 0x20, 0, 1)
+        val result = FleetProtocol.decodeChunks(broken)
+        assertTrue(result.chunks.isEmpty())
+        assertEquals(0, result.consumed)
+        assertNotNull(result.error)
+    }
+
+    @Test
+    fun `an empty buffer is nothing to decode and no error`() {
+        val result = FleetProtocol.decodeChunks(ByteArray(0))
+        assertTrue(result.chunks.isEmpty())
+        assertEquals(0, result.consumed)
+        assertNull(result.error)
+    }
+
+    @Test
+    fun `a chunk may carry no payload at all`() {
+        val result = FleetProtocol.decodeChunks(
+            FleetProtocol.encodeChunk(FleetProtocol.CHUNK_AUDIO, ByteArray(0)))
+        assertEquals(1, result.chunks.size)
+        assertEquals(0, result.chunks[0].payload.size)
+        assertEquals(5, result.consumed)
+        assertNull(result.error)
+    }
+
+    @Test
+    fun `the biggest allowed payload survives the round trip`() {
+        val payload = ByteArray(FleetProtocol.MAX_PAYLOAD) { 7 }
+        val result = FleetProtocol.decodeChunks(
+            FleetProtocol.encodeChunk(FleetProtocol.CHUNK_FRAME, payload))
+        assertEquals(1, result.chunks.size)
+        assertEquals(FleetProtocol.MAX_PAYLOAD, result.chunks[0].payload.size)
+        assertNull(result.error)
     }
 }
 ```
@@ -191,6 +261,21 @@ object FleetProtocol {
     data class Chunk(val type: Int, val payload: ByteArray)
 
     /**
+     * What one decoding pass found.
+     *
+     * [consumed] is how many bytes were taken from the buffer: the caller
+     * keeps the remainder for the next read.  [error] is null while the
+     * stream is healthy.  A broken length means the stream is out of step —
+     * the reader has to give up instead of waiting for bytes that will never
+     * make sense.
+     */
+    data class DecodeResult(
+        val chunks: List<Chunk>,
+        val consumed: Int,
+        val error: String? = null
+    )
+
+    /**
      * Frame one payload.  An empty array means the payload did not fit, which
      * is a programming error rather than a network condition: the caller must
      * not put more than [MAX_PAYLOAD] into a chunk.
@@ -209,9 +294,10 @@ object FleetProtocol {
 
     /**
      * Decode every complete chunk in the buffer.  A trailing partial chunk is
-     * left for the next read — a stream has no message boundaries.
+     * left for the next read — a stream has no message boundaries — and
+     * [DecodeResult.consumed] says where that remainder starts.
      */
-    fun decodeChunks(buffer: ByteArray): List<Chunk> {
+    fun decodeChunks(buffer: ByteArray): DecodeResult {
         val out = mutableListOf<Chunk>()
         var offset = 0
         while (buffer.size - offset >= 5) {
@@ -220,12 +306,14 @@ object FleetProtocol {
                 ((buffer[offset + 2].toInt() and 0xFF) shl 16) or
                 ((buffer[offset + 3].toInt() and 0xFF) shl 8) or
                 (buffer[offset + 4].toInt() and 0xFF)
-            if (length < 0 || length > MAX_PAYLOAD) break
+            if (length < 0 || length > MAX_PAYLOAD) {
+                return DecodeResult(out, offset, "impossible length $length")
+            }
             if (buffer.size - offset - 5 < length) break
             out += Chunk(type, buffer.copyOfRange(offset + 5, offset + 5 + length))
             offset += 5 + length
         }
-        return out
+        return DecodeResult(out, offset, null)
     }
 }
 ```
@@ -233,7 +321,7 @@ object FleetProtocol {
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `./gradlew testDebugUnitTest --tests '*FleetProtocolTest*' --no-daemon`
-Expected: BUILD SUCCESSFUL, 4 теста зелёные.
+Expected: BUILD SUCCESSFUL, 10 тестов зелёные.
 
 - [ ] **Step 5: Закоммитить**
 
