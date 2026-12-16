@@ -1138,7 +1138,7 @@ git commit -m "feat(fleet): раздел настроек панели и при
 
 - [ ] **Step 1: Написать падающий тест**
 
-Тест поднимает локальный HTTP-сервер (`com.sun.net.httpserver.HttpServer`, доступен в JVM-тестах) и проверяет пути, заголовок авторизации и разбор ответа.
+Тест поднимает локальный HTTP-сервер и проверяет пути, заголовок авторизации и разбор ответа. Образец ниже написан на `com.sun.net.httpserver.HttpServer` — в этом проекте он **не компилируется**: модуль JDK `jdk.httpserver` отсутствует в compile classpath unit-тестов AGP (там `android.jar`), и файл с таким импортом не даёт запуститься ни одному тесту модуля. Поэтому исполнитель пишет тот же тест на минимальном сервере из `java.net.ServerSocket` (он есть в `android.jar`, новых зависимостей не требуется), сохраняя без изменений имена четырёх тестов, клиент `FleetClient("http://127.0.0.1:<порт>", "gw-test", "secret-value")` и все утверждения образца.
 
 ```kotlin
 package com.callagent.gateway.fleet
@@ -1335,7 +1335,8 @@ class FleetClient(
         connection.setRequestProperty("Authorization", "Bearer $deviceSecret")
         connection.setRequestProperty("Content-Type", "application/json")
         connection.setRequestProperty("User-Agent", "devicetools")
-        connection.connect()
+        // Not connected here on purpose: setDoOutput() throws once the
+        // connection is open, and post() sets it after open() returns.
         connection
     } catch (e: Exception) {
         null
