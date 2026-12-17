@@ -48,7 +48,7 @@
 
 **Interfaces:**
 - Consumes: только стандартная библиотека.
-- Produces: `PendingLogins(ttl_sec=TTL_SEC, per_address_limit=PER_ADDRESS_LIMIT, max_entries=MAX_ENTRIES)`; `create(address: str) -> str` (бросает `TooManyLogins`); `confirm(code: str, telegram_id: str, username: str, first_name: str) -> str` — одно из `"confirmed"`, `"already"`, `"expired"`, `"unknown"`; `state(code: str) -> str` — `"pending"`, `"confirmed"` или `"unknown"`; `claim(code: str) -> dict | None` с ключами `telegram_id`, `username`, `first_name`; `discard(code: str) -> None`; исключение `TooManyLogins`; константы `TTL_SEC = 300.0`, `PER_ADDRESS_LIMIT = 8`, `MAX_ENTRIES = 256`, `ALPHABET`, `CODE_LENGTH = 8`.
+- Produces: `PendingLogins(ttl_sec=TTL_SEC, per_address_limit=PER_ADDRESS_LIMIT, max_entries=MAX_ENTRIES)`; `create(address: str) -> str` (бросает `TooManyLogins`); `confirm(code: str, telegram_id: str, username: str, first_name: str) -> str` — одно из `"confirmed"`, `"already"`, `"expired"`, `"unknown"`; пустой `telegram_id` отвечает `"unknown"` и запись не трогает; `state(code: str) -> str` — `"pending"`, `"confirmed"` или `"unknown"`; `claim(code: str) -> dict | None` с ключами `telegram_id`, `username`, `first_name`; `discard(code: str) -> None`; исключение `TooManyLogins`; константы `TTL_SEC = 300.0`, `PER_ADDRESS_LIMIT = 8`, `MAX_ENTRIES = 256`, `ALPHABET`, `CODE_LENGTH = 8`.
 
 - [ ] **Step 1: Написать падающие тесты**
 
@@ -145,6 +145,16 @@ def test_a_discarded_code_is_gone():
     code = logins.create("10.0.0.1")
     logins.discard(code)
     assert logins.state(code) == "unknown"
+
+
+def test_a_confirmation_without_an_account_is_refused():
+    logins = PendingLogins()
+    code = logins.create("10.0.0.1")
+    assert logins.confirm(code, "", "ivan", "Иван") == "unknown"
+    assert logins.state(code) == "pending"
+    assert logins.claim(code) is None
+    # Пустая попытка код не съедает: его можно подтвердить по-настоящему.
+    assert logins.confirm(code, "42", "ivan", "Иван") == "confirmed"
 ```
 
 - [ ] **Step 2: Запустить тесты и убедиться, что они падают**
@@ -248,13 +258,19 @@ class PendingLogins:
 
         `confirmed` — подтверждён сейчас; `already` — этот же Telegram id уже
         подтвердил его (Telegram может доставить обновление дважды); `expired` —
-        код уже подтверждён другим аккаунтом; `unknown` — кода нет или он истёк.
+        код уже подтверждён другим аккаунтом; `unknown` — кода нет, он истёк или
+        пришёл пустой идентификатор.
         """
         now = time.monotonic()
         with self._lock:
             self._sweep(now)
             entry = self._entries.get(code)
             if entry is None:
+                return "unknown"
+            if not telegram_id:
+                # Пустой идентификатор подтверждением не считается: запись иначе
+                # осталась бы «подтверждённой» без имени, а повторный вызов не
+                # стал бы идемпотентным.
                 return "unknown"
             if entry.confirmed:
                 return "already" if entry.telegram_id == telegram_id else "expired"
@@ -303,7 +319,7 @@ cd ~/Desktop/Minimax/fleet-console
 .venv/bin/python -m pytest tests/test_logins.py -q
 ```
 
-Ожидание: `10 passed`.
+Ожидание: `11 passed`.
 
 - [ ] **Step 5: Прогнать весь набор**
 
@@ -311,7 +327,7 @@ cd ~/Desktop/Minimax/fleet-console
 .venv/bin/python -m pytest tests -q
 ```
 
-Ожидание: `136 passed` (126 было, 10 новых).
+Ожидание: `137 passed` (126 было, 11 новых).
 
 - [ ] **Step 6: Закоммитить**
 
@@ -534,7 +550,7 @@ def send_message(bot_token: str, chat_id, text: str) -> None:
 .venv/bin/python -m pytest tests -q
 ```
 
-Ожидание: `142 passed`.
+Ожидание: `143 passed`.
 
 - [ ] **Step 6: Закоммитить**
 
@@ -714,6 +730,18 @@ def test_a_failed_registration_does_not_stop_the_panel(tmp_path, monkeypatch):
     app, conn = _app(tmp_path, base_url="https://panel.example")
     with TestClient(app) as client:
         assert client.get("/login").status_code == 200
+
+
+def test_a_non_ascii_secret_is_refused(tmp_path, monkeypatch):
+    client, app, sent = _client(tmp_path, monkeypatch)
+    code = app.state.logins.create("10.0.0.1")
+    # Сырые байты: клиент не отправляет не-ASCII строку в заголовке.
+    response = client.post(
+        "/bot/webhook", json=_update(f"/start {code}"),
+        headers=[(b"x-telegram-bot-api-secret-token", b"caf\xe9")])
+    assert response.status_code == 403
+    assert app.state.logins.state(code) == "pending"
+    assert sent == []
 ```
 
 В `tests/conftest.py` добавить параметр `base_url` в оба помощника (остальное не трогать):
@@ -816,7 +844,9 @@ async def webhook(request: Request):
     settings = request.app.state.settings
     given = request.headers.get(SECRET_HEADER, "")
     expected = telegram.webhook_secret(settings.secret_key)
-    if not hmac.compare_digest(given, expected):
+    # Байты: `compare_digest` на не-ASCII строках бросает `TypeError`, и такой
+    # запрос получил бы 500 вместо 403.
+    if not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
         # Тело не разбираем: чужой запрос не должен влиять ни на что.
         raise HTTPException(status_code=403, detail="forbidden")
     try:
@@ -952,7 +982,7 @@ def create_app(settings: Settings | None = None, db=None, hub: Hub | None = None
 .venv/bin/python -m pytest tests/test_bot_api.py -q
 ```
 
-Ожидание: `12 passed`.
+Ожидание: `13 passed`.
 
 - [ ] **Step 5: Прогнать весь набор**
 
@@ -960,7 +990,7 @@ def create_app(settings: Settings | None = None, db=None, hub: Hub | None = None
 .venv/bin/python -m pytest tests -q
 ```
 
-Ожидание: `154 passed`.
+Ожидание: `156 passed`.
 
 - [ ] **Step 6: Закоммитить**
 
@@ -1505,7 +1535,7 @@ def test_a_pending_row_does_not_block_the_bootstrap_account(tmp_path):
 .venv/bin/python -m pytest tests -q
 ```
 
-Ожидание: `152 passed` (154 после Task 3, минус 12 тестов виджета, плюс 10 новых).
+Ожидание: `154 passed` (156 после Task 3, минус 12 тестов виджета, плюс 10 новых).
 
 - [ ] **Step 9: Закоммитить**
 
@@ -1569,7 +1599,7 @@ cd ~/Desktop/Minimax/fleet-console
 .venv/bin/python -m pytest tests -q
 ```
 
-Ожидание: `152 passed`.
+Ожидание: `154 passed`.
 
 ```bash
 git add README.md
