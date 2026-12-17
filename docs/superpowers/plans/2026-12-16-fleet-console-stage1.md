@@ -3656,6 +3656,22 @@ git commit -m "fix: границы long-poll, единый отказ привя
   следующей команды, будет приписан ей; в этапе 1 оно записывается в журнал
   как известное, а не чинится: идентификатор потребовал бы правки приложения.
 
+  Два правила, общие для всех эндпойнтов этой задачи:
+
+  1. **Ни одного обращения к SQLite на цикле событий.** `send_sms`, `ussd` и
+     `events` — `async def` (тело и поток), поэтому проверки сессии, права и
+     существования линии уходят в поток одним вызовом `_prepare_async`, а
+     чтение статусов в SSE — через `asyncio.to_thread(_status_rows, …)`.
+     Синхронные эндпойнты выполняются в пуле потоков и зовут `_prepare`
+     напрямую. Ровно тот же дефект в Task 12 стоил панели 5,54 с простоя и
+     500-го ответа при удержанной пишущей блокировке.
+  2. **Тело принимается и как JSON, и как HTML-форма.** Страница линии (Task
+     15) отправляет обычную HTMX-форму, то есть `application/x-www-form-urlencoded`,
+     а API отвечает тем, кто говорит на JSON. `_payload()` разбирает оба вида;
+     не-JSON и не-объект дают 400, а не 500. `limit` у журнала разбирается с
+     перехватом `ValueError` (400) и зажимается в `[1, 500]`: телефон на
+     отрицательном лимите падает без ответа.
+
 - [ ] **Step 1: Написать падающий тест**
 
 ```python
@@ -3728,12 +3744,29 @@ def test_ussd_is_allowed_for_an_admin(tmp_path, monkeypatch):
     response = client.post("/api/devices/gw-1/ussd", json={"code": "*100#"})
     assert response.status_code == 200
     assert response.json()["pending"] is True
+
+
+def test_a_form_post_is_accepted_as_well_as_json(tmp_path, monkeypatch):
+    import app.panel_api
+    monkeypatch.setattr(app.panel_api, "RESULT_WAIT_SEC", 0.2)
+    app, conn, client = _panel_client(tmp_path, 1)
+    _world(conn)
+    # The line page posts an ordinary HTMX form, which is form-encoded.
+    response = client.post("/api/devices/gw-1/ussd", data={"code": "*100#"})
+    assert response.status_code == 200
+    assert response.json()["pending"] is True
+
+
+def test_a_malformed_journal_limit_is_refused(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 1)
+    _world(conn)
+    assert client.get("/api/devices/gw-1/journal?limit=abc").status_code == 400
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: FAILED — 5 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/401/403.
+Expected: FAILED — 7 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/400/401/403.
 
 - [ ] **Step 3: Реализовать**
 
@@ -3779,6 +3812,51 @@ def _device_or_404(conn, device_id: str):
     if row is None:
         raise HTTPException(status_code=404, detail="no such line")
     return row
+
+
+async def _payload(request: Request) -> dict:
+    """The request body as an object: JSON, or an ordinary HTML form.
+
+    The line page posts a plain HTMX form, which is form-encoded, while the
+    API answers callers that speak JSON.  Anything else is the caller's
+    mistake.
+    """
+    try:
+        body = await request.json()
+    except ValueError:
+        form = await request.form()
+        return {key: str(value) for key, value in form.items()}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="bad body")
+    return body
+
+
+def _prepare(request: Request, device_id: str, capability: str):
+    """Session, then permission, then the line's existence — in that order."""
+    user = _may_or_403(request, device_id, capability)
+    _device_or_404(request.app.state.db, device_id)
+    return user
+
+
+async def _prepare_async(request: Request, device_id: str, capability: str):
+    """The same three checks, off the event loop.
+
+    `send_sms`, `ussd` and `events` are `async def` because they read a body or
+    stream, so every SQLite call they make has to go through a thread: a held
+    write lock on the loop stalls the whole panel, measured in Task 12 at
+    5.54 s with a 500 for the unlucky request.
+    """
+    return await asyncio.to_thread(_prepare, request, device_id, capability)
+
+
+def _allowed_devices(request: Request) -> set:
+    user = _user_or_401(request)
+    return set(permissions.visible_devices(request.app.state.db, user["id"]))
+
+
+def _status_rows(conn):
+    return conn.execute(
+        "SELECT device_id, payload, collected_at FROM device_status").fetchall()
 
 
 def _run_command(request: Request, device_id: str, command: str, args: dict):
@@ -3835,24 +3913,26 @@ def devices(request: Request):
 
 @router.get("/api/devices/{device_id}")
 def device(request: Request, device_id: str):
-    _may_or_403(request, device_id, "view")
-    _device_or_404(request.app.state.db, device_id)
+    _prepare(request, device_id, "view")
     return {"id": device_id}
 
 
 @router.get("/api/devices/{device_id}/journal")
 def journal(request: Request, device_id: str):
-    _may_or_403(request, device_id, "call_log")
-    _device_or_404(request.app.state.db, device_id)
-    limit = min(int(request.query_params.get("limit", 100)), 500)
-    return _run_command(request, device_id, "journal", {"limit": limit})
+    _prepare(request, device_id, "call_log")
+    try:
+        limit = int(request.query_params.get("limit", 100))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad limit")
+    # The phone's own take() refuses a negative limit, so clamp here.
+    return _run_command(request, device_id, "journal",
+                        {"limit": min(max(limit, 1), 500)})
 
 
 @router.post("/api/devices/{device_id}/sms")
 async def send_sms(request: Request, device_id: str):
-    _may_or_403(request, device_id, "sms_send")
-    _device_or_404(request.app.state.db, device_id)
-    body = await request.json()
+    await _prepare_async(request, device_id, "sms_send")
+    body = await _payload(request)
     to = str(body.get("to", "")).strip()
     text = str(body.get("text", ""))
     if not to:
@@ -3863,9 +3943,8 @@ async def send_sms(request: Request, device_id: str):
 
 @router.post("/api/devices/{device_id}/ussd")
 async def ussd(request: Request, device_id: str):
-    _may_or_403(request, device_id, "ussd")
-    _device_or_404(request.app.state.db, device_id)
-    body = await request.json()
+    await _prepare_async(request, device_id, "ussd")
+    body = await _payload(request)
     code = str(body.get("code", "")).strip()
     if not code:
         raise HTTPException(status_code=400, detail="no code")
@@ -3874,33 +3953,27 @@ async def ussd(request: Request, device_id: str):
 
 @router.post("/api/devices/{device_id}/listen")
 def listen_start(request: Request, device_id: str):
-    _may_or_403(request, device_id, "listen")
-    _device_or_404(request.app.state.db, device_id)
+    _prepare(request, device_id, "listen")
     return _run_command(request, device_id, "listen_start", {})
 
 
 @router.delete("/api/devices/{device_id}/listen")
 def listen_stop(request: Request, device_id: str):
-    _may_or_403(request, device_id, "listen")
-    _device_or_404(request.app.state.db, device_id)
+    _prepare(request, device_id, "listen")
     return _run_command(request, device_id, "listen_stop", {})
 
 
 @router.get("/events")
 async def events(request: Request):
     """Live updates for the dashboard."""
-    user = _user_or_401(request)
-    conn = request.app.state.db
-    allowed = permissions.visible_devices(conn, user["id"])
+    allowed = await asyncio.to_thread(_allowed_devices, request)
 
     async def stream():
         last = ""
         while True:
             if await request.is_disconnected():
                 break
-            rows = conn.execute(
-                "SELECT device_id, payload, collected_at FROM device_status"
-            ).fetchall()
+            rows = await asyncio.to_thread(_status_rows, request.app.state.db)
             chunk = json.dumps([
                 {"device_id": r["device_id"],
                  "payload": json.loads(r["payload"]),
@@ -3924,7 +3997,7 @@ async def events(request: Request):
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: 5 passed.
+Expected: 7 passed. Полный набор (`python3 -m pytest tests -v`) — 45 passed.
 
 - [ ] **Step 5: Закоммитить**
 
