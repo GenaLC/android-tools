@@ -2513,8 +2513,8 @@ git init && git add . && git commit -m "feat: каркас панели — ко
 **Interfaces:**
 - Consumes: `app.config.Settings`, `app.db`.
 - Produces:
-  - `auth.verify_telegram_hash(bot_token: str, fields: dict) -> bool` — HMAC-SHA256 от отсортированных полей, как требует Telegram.
-  - `auth.find_or_create_user(conn, telegram_id, username, display_name, bootstrap_id) -> (user_id, is_admin)` — если `telegram_id == bootstrap_id`, это админ; иначе ищет привязку; иначе создаёт запись «ожидает привязки» и возвращает `user_id=None`.
+  - `auth.verify_telegram_hash(bot_token: str, fields: dict) -> bool` — HMAC-SHA256 от отсортированных полей. **Ключ HMAC — `SHA256(bot_token)`, а не сам токен**: так требует Telegram ([login-legacy](https://core.telegram.org/widgets/login-legacy): `secret_key = SHA256(<bot_token>)`). Сырой токен в качестве ключа даёт подпись, которую виджет никогда не пришлёт, и вход не работает вовсе.
+  - `auth.find_or_create_user(conn, telegram_id, username, display_name, bootstrap_id) -> (user_id, is_admin)` — если `telegram_id == bootstrap_id`, это админ; **если `bootstrap_id` пуст, админом становится первый вошедший** (спецификация 8.1: «Первый вход, если в `.env` не задан `BOOTSTRAP_TELEGRAM_ID`, становится админом»); иначе ищет привязку; иначе создаёт запись «ожидает привязки» и возвращает `user_id=None`. `is_admin` — это роль возвращённого пользователя, тот же признак, который читает `permissions.is_admin`: все Telegram-аккаунты, привязанные к админу, тоже админы (спецификация 8.2).
   - `auth.link_identity(conn, telegram_id, user_id)` — привязывает Telegram к агенту (upsert: строки может ещё не быть).
   - `auth.session_cookie(response, user_id, settings)` / `auth.current_user(request)` — сессия в подписанной cookie.
   - `auth.router` — `GET /login` (страница входа), `POST /auth/telegram` (проверка подписи Telegram, вход, редирект на `/`; если аккаунт ещё не привязан — редирект обратно на `/login?pending=1`).
@@ -2539,9 +2539,9 @@ def telegram_fields(bot_token: str, telegram_id: str = "42"):
         "auth_date": "1700000000",
     }
     data = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
-    fields["hash"] = hmac.new(
-        bot_token.encode(), data.encode(), hashlib.sha256
-    ).hexdigest()
+    # The widget signs with SHA256(bot_token) as the key, not the token itself.
+    secret_key = hashlib.sha256(bot_token.encode()).digest()
+    fields["hash"] = hmac.new(secret_key, data.encode(), hashlib.sha256).hexdigest()
     return fields
 
 
@@ -2559,6 +2559,16 @@ def test_a_wrong_signature_is_refused():
 def test_changed_fields_break_the_signature():
     fields = telegram_fields("token")
     fields["first_name"] = "Пётр"
+    assert not auth.verify_telegram_hash("token", fields)
+
+
+def test_a_signature_made_with_the_raw_token_is_refused():
+    # Telegram never signs this way; accepting it would mean accepting a
+    # signature an attacker can forge from the token alone.
+    fields = telegram_fields("token")
+    fields["hash"] = hmac.new(
+        b"token", "\n".join(f"{k}={fields[k]}" for k in sorted(
+            k for k in fields if k != "hash")).encode(), hashlib.sha256).hexdigest()
     assert not auth.verify_telegram_hash("token", fields)
 
 
@@ -2584,7 +2594,33 @@ def test_two_telegram_accounts_can_belong_to_one_agent(tmp_path):
     auth.link_identity(conn, "2", owner_id)
     second_id, is_admin = auth.find_or_create_user(conn, "2", "b", "B", bootstrap_id="1")
     assert second_id == owner_id
-    assert not is_admin
+    # One user, one role: a second Telegram account linked to an administrator
+    # is an administrator too (spec 8.2).
+    assert is_admin
+
+
+def test_the_first_login_is_the_admin_when_no_bootstrap_id_is_set(tmp_path):
+    conn = auth.test_connection(tmp_path)
+    user_id, is_admin = auth.find_or_create_user(conn, "5", "first", "First")
+    assert is_admin
+    assert user_id is not None
+    second_id, second_is_admin = auth.find_or_create_user(
+        conn, "6", "second", "Second")
+    assert second_id is None
+    assert not second_is_admin
+
+
+def test_a_pending_row_does_not_block_the_bootstrap_account(tmp_path):
+    conn = auth.test_connection(tmp_path)
+    # An administrator already exists, so this account only waits.
+    auth.find_or_create_user(conn, "1", "boss", "Boss", bootstrap_id="1")
+    pending_id, _ = auth.find_or_create_user(conn, "9", "late", "Late", bootstrap_id="1")
+    assert pending_id is None
+    # The operator now points FLEET_BOOTSTRAP_TELEGRAM_ID at that same account.
+    user_id, is_admin = auth.find_or_create_user(
+        conn, "9", "late", "Late", bootstrap_id="9")
+    assert is_admin
+    assert user_id is not None
 
 
 def test_the_login_endpoint_refuses_a_bad_signature(tmp_path):
@@ -2606,7 +2642,7 @@ def test_an_unlinked_account_comes_back_to_the_login_page(tmp_path):
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_auth.py -v`
-Expected: FAILED — `ModuleNotFoundError: No module named 'app.auth'`.
+Expected: FAILED — `ImportError: cannot import name 'auth' from 'app'` (тест делает `from app import auth`, а модуля ещё нет).
 
 - [ ] **Step 3: Реализовать**
 
@@ -2615,6 +2651,7 @@ Expected: FAILED — `ModuleNotFoundError: No module named 'app.auth'`.
 ```python
 import hashlib
 import hmac
+import logging
 import time
 
 from fastapi import APIRouter, HTTPException, Request
@@ -2625,18 +2662,22 @@ from .config import Settings
 from .db import connect, migrate
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 
 def verify_telegram_hash(bot_token: str, fields: dict) -> bool:
-    """The signature Telegram puts into the login widget payload."""
+    """The signature Telegram puts into the login widget payload.
+
+    The HMAC key is SHA256(bot_token), not the token itself — see
+    https://core.telegram.org/widgets/login-legacy
+    """
     given = fields.get("hash", "")
     if not given:
         return False
     check = {k: v for k, v in fields.items() if k != "hash"}
     data = "\n".join(f"{k}={check[k]}" for k in sorted(check))
-    expected = hmac.new(
-        bot_token.encode(), data.encode(), hashlib.sha256
-    ).hexdigest()
+    secret_key = hashlib.sha256(bot_token.encode()).digest()
+    expected = hmac.new(secret_key, data.encode(), hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, given)
 
 
@@ -2646,9 +2687,19 @@ def test_connection(tmp_path):
     return conn
 
 
+def _any_admin(conn) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM users WHERE role = 'admin' LIMIT 1").fetchone() is not None
+
+
 def find_or_create_user(conn, telegram_id: str, username: str,
                         display_name: str, bootstrap_id: str = ""):
-    """Return (user_id, is_admin); user_id is None while nobody has linked it."""
+    """Return (user_id, is_admin); user_id is None while nobody has linked it.
+
+    `is_admin` is the role of the returned user — the same thing
+    `permissions.is_admin` reads, so every Telegram account linked to an
+    administrator is an administrator too (spec 8.2).
+    """
     row = conn.execute(
         "SELECT user_id FROM telegram_identities WHERE telegram_id = ?",
         (telegram_id,)).fetchone()
@@ -2657,17 +2708,34 @@ def find_or_create_user(conn, telegram_id: str, username: str,
             "SELECT role FROM users WHERE id = ?", (row["user_id"],)).fetchone()
         return row["user_id"], bool(user and user["role"] == "admin")
 
-    if bootstrap_id and telegram_id == bootstrap_id:
-        now = int(time.time() * 1000)
+    now = int(time.time() * 1000)
+    # Spec 8.1: the configured bootstrap account is the administrator; with
+    # none configured, the first account to log in becomes one.
+    becomes_admin = ((telegram_id == bootstrap_id) if bootstrap_id
+                     else not _any_admin(conn))
+    if becomes_admin:
         cur = conn.execute(
             "INSERT INTO users(display_name, role, created_at) VALUES(?, 'admin', ?)",
             (display_name or username or telegram_id, now))
         user_id = cur.lastrowid
-        conn.execute(
-            "INSERT INTO telegram_identities(telegram_id, user_id, username,"
-            " display_name, linked_at) VALUES(?,?,?,?,?)",
-            (telegram_id, user_id, username, display_name, now))
-        conn.commit()
+        try:
+            conn.execute(
+                "INSERT INTO telegram_identities(telegram_id, user_id, username,"
+                " display_name, linked_at, pending_since) VALUES(?,?,?,?,?,NULL)"
+                " ON CONFLICT(telegram_id) DO UPDATE SET user_id = excluded.user_id,"
+                " username = excluded.username, display_name = excluded.display_name,"
+                " linked_at = excluded.linked_at, pending_since = NULL",
+                (telegram_id, user_id, username, display_name, now))
+            conn.commit()
+        except Exception:
+            # A half-written administrator keeps a write transaction open, and
+            # every other writer in the panel then fails with `database is
+            # locked` about five seconds later.
+            conn.rollback()
+            raise
+        if not bootstrap_id:
+            log.warning("FLEET_BOOTSTRAP_TELEGRAM_ID is not set: telegram id %s "
+                        "became the first administrator", telegram_id)
         return user_id, True
 
     conn.execute(
@@ -2676,7 +2744,7 @@ def find_or_create_user(conn, telegram_id: str, username: str,
         " VALUES(?, NULL, ?, ?, NULL, ?)"
         " ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username,"
         " display_name=excluded.display_name, pending_since=excluded.pending_since",
-        (telegram_id, username, display_name, int(time.time() * 1000)))
+        (telegram_id, username, display_name, now))
     conn.commit()
     return None, False
 
@@ -2792,7 +2860,7 @@ async def auth_telegram(request: Request):
 ```
 
 Run: `python3 -m pytest tests/test_auth.py -v`
-Expected: 8 passed.
+Expected: 11 passed.
 
 - [ ] **Step 5: Закоммитить**
 
@@ -3576,6 +3644,12 @@ Expected: FAILED — 404: маршрута `GET /` ещё нет.
 `app/static/app.js` — подписка на `/events` через `EventSource`, обновление
 карточек по `device_id`, относительное время «N с назад» пересчитывается на
 стороне браузера раз в 30 секунд.
+
+Если `settings.bootstrap_telegram_id` пуст, `index.html` показывает сверху
+предупреждение «`FLEET_BOOTSTRAP_TELEGRAM_ID` не задан — первый вошедший стал
+администратором; задайте переменную в `.env` и перезапустите панель».
+Спецификация 8.1 требует и лог, и предупреждение в панели: лог пишет
+`app/auth.py`, баннер — эта страница.
 
 - [ ] **Step 4: Убедиться, что тест проходит**
 
