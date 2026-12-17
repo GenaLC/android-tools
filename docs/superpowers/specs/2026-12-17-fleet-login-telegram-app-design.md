@@ -171,7 +171,8 @@ Cookie `fleet-login`: `URLSafeTimedSerializer(secret_key, salt="fleet-login")`,
 * `/start` без кода и истёкший код → не подтверждены, бот получает
   соответствующий ответ;
 * `status`: `pending` → `ok` (cookie `fleet-session` выдана, `fleet-login`
-  удалена) → повторный опрос `expired`;
+  удалена); код одноразовый — после `ok` его нет в хранилище, а повторный
+  опрос без cookie входа отвечает `none`;
 * непривязанный Telegram → `unlinked`, сессии нет;
 * `setWebhook` вызывается при https-адресе и не вызывается при http;
 * девятый код с одного адреса → 429.
