@@ -3516,6 +3516,8 @@ git commit -m "feat: API панели — карточки, журнал, SMS, U
 - Create: `~/Desktop/Minimax/fleet-console/app/templates/base.html`
 - Create: `~/Desktop/Minimax/fleet-console/app/static/app.css`
 - Create: `~/Desktop/Minimax/fleet-console/app/static/app.js`
+- Create: `~/Desktop/Minimax/fleet-console/app/static/htmx.min.js` (локальная копия HTMX, в репозиторий — на CDN в рантайме панель не ходит)
+- Modify: `~/Desktop/Minimax/fleet-console/app/panel_api.py` (добавить `GET /`)
 - Test: `~/Desktop/Minimax/fleet-console/tests/test_pages.py`
 
 **Interfaces:**
@@ -3525,10 +3527,13 @@ git commit -m "feat: API панели — карточки, журнал, SMS, U
 - [ ] **Step 1: Написать падающий тест**
 
 ```python
+from fastapi.testclient import TestClient
+
 from app.db import connect, migrate
 from app.hub import Hub
 from app.main import create_app
 from app import permissions
+from conftest import _agent, _device, _session_for, _settings
 
 
 def test_the_dashboard_shows_a_card_per_line(tmp_path):
@@ -3537,16 +3542,18 @@ def test_the_dashboard_shows_a_card_per_line(tmp_path):
     app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
     _agent(conn, 2)
     _device(conn, "gw-1", "Bandit-1001")
-    permissions.set_grant(conn, 2, "gw-1", 1)
+    # granted_by is None: the agent is the only user in this database, and
+    # device_grants.granted_by is a foreign key onto users(id).
+    permissions.set_grant(conn, 2, "gw-1", None)
     conn.execute("INSERT INTO device_status(device_id, payload, collected_at)"
                  " VALUES('gw-1','{\"battery\":63,"
                  "\"sims\":[{\"carrier\":\"Beeline\"}]}',1)")
     conn.commit()
-    client = app.test_client()
-    client.set_cookie("fleet-session", _session_for(app, 2))
+    client = TestClient(app)
+    client.cookies.set("fleet-session", _session_for(app, 2))
     response = client.get("/")
     assert response.status_code == 200
-    body = response.get_data(as_text=True)
+    body = response.text
     assert "Bandit-1001" in body
     assert "Beeline" in body
 ```
@@ -3554,7 +3561,7 @@ def test_the_dashboard_shows_a_card_per_line(tmp_path):
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_pages.py -v`
-Expected: FAILED — 404 или нет шаблона.
+Expected: FAILED — 404: маршрута `GET /` ещё нет.
 
 - [ ] **Step 3: Реализовать**
 
@@ -3579,7 +3586,9 @@ Expected: 1 passed.
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add . && git commit -m "feat: дашборд карточек линий"
+git add app/templates/base.html app/templates/index.html app/static/app.css \
+        app/static/app.js app/static/htmx.min.js app/panel_api.py tests/test_pages.py
+git commit -m "feat: дашборд карточек линий"
 ```
 
 ---
@@ -3597,10 +3606,13 @@ git add . && git commit -m "feat: дашборд карточек линий"
 - [ ] **Step 1: Написать падающий тест**
 
 ```python
+from fastapi.testclient import TestClient
+
 from app.db import connect, migrate
 from app.hub import Hub
 from app.main import create_app
 from app import permissions
+from conftest import _agent, _device, _session_for, _settings
 
 
 def test_the_device_page_lists_the_journal(tmp_path):
@@ -3609,13 +3621,15 @@ def test_the_device_page_lists_the_journal(tmp_path):
     app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
     _agent(conn, 2)
     _device(conn, "gw-1", "Bandit-1001")
-    permissions.set_grant(conn, 2, "gw-1", 1)
+    # granted_by is None: the agent is the only user in this database, and
+    # device_grants.granted_by is a foreign key onto users(id).
+    permissions.set_grant(conn, 2, "gw-1", None)
     conn.commit()
-    client = app.test_client()
-    client.set_cookie("fleet-session", _session_for(app, 2))
+    client = TestClient(app)
+    client.cookies.set("fleet-session", _session_for(app, 2))
     response = client.get("/devices/gw-1")
     assert response.status_code == 200
-    assert "Журнал" in response.get_data(as_text=True)
+    assert "Журнал" in response.text
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
@@ -3638,7 +3652,8 @@ Expected: 1 passed.
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add . && git commit -m "feat: страница линии — журнал, SMS, USSD"
+git add app/templates/device.html app/panel_api.py tests/test_device_page.py
+git commit -m "feat: страница линии — журнал, SMS, USSD"
 ```
 
 ---
@@ -3665,18 +3680,21 @@ git add . && git commit -m "feat: страница линии — журнал, 
 - [ ] **Step 1: Написать падающий тест**
 
 ```python
+from fastapi.testclient import TestClient
+
 from app.db import connect, migrate
 from app.hub import Hub
 from app.main import create_app
 from app import permissions
+from conftest import _agent, _device, _session_for, _settings
 
 
 def _admin_client(tmp_path, user_id):
     conn = connect(tmp_path / "fleet.db")
     migrate(conn)
     app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
-    client = app.test_client()
-    client.set_cookie("fleet-session", _session_for(app, user_id))
+    client = TestClient(app)
+    client.cookies.set("fleet-session", _session_for(app, user_id))
     return app, conn, client
 
 
@@ -3708,13 +3726,13 @@ def test_a_pairing_code_is_issued_for_a_new_line(tmp_path):
     conn.commit()
     response = client.post("/admin/devices", json={"name": "Bandit-1002"})
     assert response.status_code == 200
-    assert len(response.get_json()["code"]) == 6
+    assert len(response.json()["code"]) == 6
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_admin_api.py -v`
-Expected: FAILED — 404 или ModuleNotFoundError.
+Expected: FAILED — 3 failed. Маршрутов `/admin/*` ещё нет, поэтому `GET /admin` отвечает 404 вместо 403, а оба POST — 404 вместо 200.
 
 - [ ] **Step 3: Реализовать**
 
@@ -3729,6 +3747,20 @@ Expected: FAILED — 404 или ModuleNotFoundError.
 
 Каждое изменение (выдача прав, привязка Telegram, создание линии) пишется
 в `audit_log`: `at_ms`, `user_id`, `telegram_id`, `action`, `device_id`, `detail`.
+
+`telegram_id` в `audit_log` — это Telegram-аккаунт администратора, выполнившего
+действие. `current_user` возвращает только `id`, `display_name` и `role`, поэтому
+`admin_api` берёт его из `telegram_identities`
+(`SELECT telegram_id FROM telegram_identities WHERE user_id = ? ORDER BY linked_at LIMIT 1`),
+а если строки нет — пишет пустую строку (колонка `NOT NULL DEFAULT ''`).
+
+`POST /admin/users/{id}/grants` с `{device_ids: [...]}` **заменяет** набор линий
+агента целиком: строки, которых нет в списке, отзываются через
+`permissions.revoke_grant`. Форма в `admin.html` присылает полный выбор, а не
+приращение.
+
+**Каждый эндпойнт обязан делать `conn.commit()`** — закреплённый тест читает
+результат через собственное соединение сразу после ответа.
 
 В `app/main.py`, в `create_app`:
 
@@ -3746,7 +3778,8 @@ Expected: 3 passed.
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add . && git commit -m "feat: админка — агенты, линии, функции, привязки, коды"
+git add app/admin_api.py app/templates/admin.html app/main.py tests/test_admin_api.py
+git commit -m "feat: админка — агенты, линии, функции, привязки, коды"
 ```
 
 ---
