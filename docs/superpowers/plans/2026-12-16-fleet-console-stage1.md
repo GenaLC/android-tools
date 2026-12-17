@@ -3672,6 +3672,29 @@ git commit -m "fix: границы long-poll, единый отказ привя
      перехватом `ValueError` (400) и зажимается в `[1, 500]`: телефон на
      отрицательном лимите падает без ответа.
 
+  Ещё четыре правила, добавленные по итогам ревью этой задачи:
+
+  3. **Отобранный `view` действительно отбирает.** `visible_devices` знает
+     только о выданных линиях, поэтому список карточек и поток SSE
+     продолжали бы отдавать телеметрию после снятой галочки. `_visible()`
+     требует для каждой линии ещё и `permissions.may(…, "view")`.
+  4. **Поток SSE перепроверяет права на каждом тике.** `allowed` считается
+     заново внутри цикла, а не один раз при подключении: отозванная линия,
+     снятый `view` или истёкшая сессия обязаны остановить поток сразу, не
+     дожидаясь переподключения браузера. До открытия потока проверка выполняется
+     один раз — анонимный получает 401, а не пустой поток.
+  5. **Ожидание ответа телефона не держит поток из пула.** `take_result` не
+     блокирует, поэтому `_run_command` ждёт на цикле событий. Прежний вариант
+     занимал поток исполнителя на все десять секунд, а на VPS с двумя ядрами
+     таких потоков шесть — шесть команд без ответа заставляли голодать поток
+     SSE, то есть именно то, чего эта обёртка должна была избегать.
+  6. **Действия пишутся в `audit_log`.** Спецификация §8.3 требует журнал
+     действий с отдельной пометкой прослушки, USSD и отправки SMS; до сих пор
+     у таблицы не было ни одного писателя. `_audit()` пишет строку для
+     `listen_start`, `listen_stop`, `ussd` и `send_sms`: кто, какую линию, что
+     сделал. `telegram_id` берётся из `telegram_identities`, потому что
+     `current_user` его не возвращает.
+
 - [ ] **Step 1: Написать падающий тест**
 
 ```python
@@ -3680,6 +3703,7 @@ from fastapi.testclient import TestClient
 from app.db import connect, migrate
 from app.hub import Hub
 from app.main import create_app
+from app import permissions
 from conftest import _session_for, _settings
 
 
@@ -3775,12 +3799,78 @@ def test_one_line_answers_with_its_card(tmp_path):
     assert card["id"] == "gw-1"
     assert card["name"] == "One"
     assert card["status"]["battery"] == 63
+
+
+def test_a_revoked_view_stops_the_cards_and_the_stream(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    conn.execute("INSERT INTO device_status(device_id, payload, collected_at)"
+                 " VALUES('gw-1','{\"battery\":63}',1)")
+    permissions.set_capability(conn, 2, "view", False)
+    conn.commit()
+    assert client.get("/api/devices").json() == []
+    with client.stream("GET", "/events") as stream:
+        assert stream.status_code == 200
+        assert next(stream.iter_lines()) == "data: []"
+
+
+def test_the_stream_needs_a_session(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    # The answer must come before the stream opens, not inside it.
+    assert TestClient(app).get("/events").status_code == 401
+
+
+def test_a_command_is_written_to_the_action_journal(tmp_path, monkeypatch):
+    import app.panel_api
+    monkeypatch.setattr(app.panel_api, "RESULT_WAIT_SEC", 0.2)
+    app, conn, client = _panel_client(tmp_path, 1)
+    _world(conn)
+    assert client.post("/api/devices/gw-1/ussd",
+                       json={"code": "*100#"}).status_code == 200
+    row = conn.execute("SELECT user_id, action, device_id, detail FROM audit_log"
+                       ).fetchone()
+    assert row["user_id"] == 1
+    assert row["action"] == "ussd"
+    assert row["device_id"] == "gw-1"
+    assert "*100#" in row["detail"]
+
+
+def test_the_command_carries_what_was_sent(tmp_path, monkeypatch):
+    import app.panel_api
+    monkeypatch.setattr(app.panel_api, "RESULT_WAIT_SEC", 0.2)
+    app, conn, client = _panel_client(tmp_path, 1)
+    _world(conn)
+    assert client.post("/api/devices/gw-1/sms", json={
+        "to": "+79990001122", "text": "hi"}).status_code == 200
+    command = app.state.hub.take_command("gw-1", 1)
+    assert command["command"] == "send_sms"
+    assert command["args"] == {"to": "+79990001122", "text": "hi"}
+
+
+def test_a_non_string_recipient_is_refused(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    response = client.post("/api/devices/gw-1/sms", json={
+        "to": {"nope": 1}, "text": "hi"})
+    assert response.status_code == 400
+
+
+def test_an_agent_without_a_grant_cannot_probe_for_lines(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    # gw-9 does not exist, and the agent must not learn that from the answer.
+    assert client.get("/api/devices/gw-9").status_code == 403
+    assert client.get("/api/devices/gw-9/journal").status_code == 403
+    admin = TestClient(app)
+    admin.cookies.set("fleet-session", _session_for(app, 1))
+    assert admin.get("/api/devices/gw-9").status_code == 404
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: FAILED — 8 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/400/401/403.
+Expected: FAILED — 14 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/400/401/403.
 
 - [ ] **Step 3: Реализовать**
 
@@ -3803,6 +3893,9 @@ router = APIRouter()
 
 # How long an endpoint waits for the phone to answer a command.
 RESULT_WAIT_SEC = 10.0
+
+# The actions the design spec's journal singles out: прослушка, USSD, отправка SMS.
+AUDITED = ("listen_start", "listen_stop", "ussd", "send_sms")
 
 
 def _user_or_401(request: Request):
@@ -3847,6 +3940,21 @@ def _card(conn, device_id: str) -> dict:
     }
 
 
+def _visible(conn, user_id: int) -> list[str]:
+    """Lines this user may see: granted **and** allowed to view.
+
+    `permissions.visible_devices` knows only about grants, so a revoked `view`
+    would leave the cards and the live stream flowing: the administrator
+    unchecks the box and nothing changes.
+    """
+    return [device_id for device_id in permissions.visible_devices(conn, user_id)
+            if permissions.may(conn, user_id, device_id, "view")]
+
+
+def _cards(conn, user_id: int) -> list[dict]:
+    return [_card(conn, device_id) for device_id in _visible(conn, user_id)]
+
+
 async def _payload(request: Request) -> dict:
     """The request body as an object: JSON, or an ordinary HTML form.
 
@@ -3864,6 +3972,14 @@ async def _payload(request: Request) -> dict:
     return body
 
 
+def _text(body: dict, key: str) -> str:
+    """A string field, or 400: a dict or a list would reach the phone as text."""
+    value = body.get(key, "")
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail=f"bad {key}")
+    return value
+
+
 def _prepare(request: Request, device_id: str, capability: str):
     """Session, then permission, then the line's existence — in that order."""
     user = _may_or_403(request, device_id, capability)
@@ -3874,17 +3990,17 @@ def _prepare(request: Request, device_id: str, capability: str):
 async def _prepare_async(request: Request, device_id: str, capability: str):
     """The same three checks, off the event loop.
 
-    `send_sms`, `ussd` and `events` are `async def` because they read a body or
-    stream, so every SQLite call they make has to go through a thread: a held
-    write lock on the loop stalls the whole panel, measured in Task 12 at
-    5.54 s with a 500 for the unlucky request.
+    Every endpoint here is `async def` because it reads a body or a query, so
+    every SQLite call has to go through a thread: a held write lock on the
+    loop stalls the whole panel, measured in Task 12 at 5.54 s with a 500 for
+    the unlucky request.
     """
     return await asyncio.to_thread(_prepare, request, device_id, capability)
 
 
 def _allowed_devices(request: Request) -> set:
     user = _user_or_401(request)
-    return set(permissions.visible_devices(request.app.state.db, user["id"]))
+    return set(_visible(request.app.state.db, user["id"]))
 
 
 def _status_rows(conn):
@@ -3892,9 +4008,37 @@ def _status_rows(conn):
         "SELECT device_id, payload, collected_at FROM device_status").fetchall()
 
 
-def _run_command(request: Request, device_id: str, command: str, args: dict):
-    """Send a command to the phone and wait a little for the answer."""
+def _audit(conn, user, device_id: str, command: str, args: dict) -> None:
+    """Who did what to which line — the design spec's action journal.
+
+    `current_user` returns no Telegram id, so it comes from the identity table;
+    a user without a linked account leaves the column empty.
+    """
+    row = conn.execute(
+        "SELECT telegram_id FROM telegram_identities WHERE user_id = ?"
+        " ORDER BY linked_at LIMIT 1", (user["id"],)).fetchone()
+    conn.execute(
+        "INSERT INTO audit_log(at_ms, user_id, telegram_id, action, device_id,"
+        " detail) VALUES(?,?,?,?,?,?)",
+        (int(time.time() * 1000), user["id"],
+         row["telegram_id"] if row else "", command, device_id,
+         json.dumps(args, ensure_ascii=False)))
+    conn.commit()
+
+
+async def _run_command(request: Request, device_id: str, command: str,
+                       args: dict, user):
+    """Send a command to the phone and wait a little for the answer.
+
+    The wait lives on the event loop: `take_result` does not block, so no pool
+    thread is held for ten seconds.  Holding one starved every other user of
+    the same executor — the SSE stream among them — on a small VPS, where the
+    default executor has only a handful of threads.
+    """
     hub = request.app.state.hub
+    if command in AUDITED:
+        await asyncio.to_thread(_audit, request.app.state.db, user,
+                                device_id, command, args)
     # The phone's answer carries no command id (spec §5 does not require one),
     # so anything left in the queue belongs to a command the panel already gave
     # up on.  Drop it first, or this command would read a stale answer as its
@@ -3908,92 +4052,88 @@ def _run_command(request: Request, device_id: str, command: str, args: dict):
         result = hub.take_result(device_id)
         if result is not None:
             return result
-        time.sleep(0.05)
+        await asyncio.sleep(0.05)
     # The phone is slow or offline: the command is already queued.
     return {"ok": False, "pending": True}
 
 
-async def _run_command_async(request: Request, device_id: str, command: str,
-                             args: dict):
-    """The same wait, off the event loop.
-
-    `_run_command` sleeps in a loop, and an `async def` endpoint runs on the
-    event loop: a ten-second wait there would stall every other request,
-    including the SSE stream.  The sync endpoints already run in the
-    threadpool, so they keep calling `_run_command` directly.
-    """
-    return await asyncio.to_thread(_run_command, request, device_id, command, args)
-
-
 @router.get("/api/devices")
-def devices(request: Request):
-    user = _user_or_401(request)
-    conn = request.app.state.db
-    return [_card(conn, device_id)
-            for device_id in permissions.visible_devices(conn, user["id"])]
+async def devices(request: Request):
+    user = await asyncio.to_thread(_user_or_401, request)
+    return await asyncio.to_thread(_cards, request.app.state.db, user["id"])
 
 
 @router.get("/api/devices/{device_id}")
-def device(request: Request, device_id: str):
-    _prepare(request, device_id, "view")
-    return _card(request.app.state.db, device_id)
+async def device(request: Request, device_id: str):
+    await _prepare_async(request, device_id, "view")
+    return await asyncio.to_thread(_card, request.app.state.db, device_id)
 
 
 @router.get("/api/devices/{device_id}/journal")
-def journal(request: Request, device_id: str):
-    _prepare(request, device_id, "call_log")
+async def journal(request: Request, device_id: str):
+    user = await _prepare_async(request, device_id, "call_log")
     try:
         limit = int(request.query_params.get("limit", 100))
     except ValueError:
         raise HTTPException(status_code=400, detail="bad limit")
     # The phone's own take() refuses a negative limit, so clamp here.
-    return _run_command(request, device_id, "journal",
-                        {"limit": min(max(limit, 1), 500)})
+    return await _run_command(request, device_id, "journal",
+                              {"limit": min(max(limit, 1), 500)}, user)
 
 
 @router.post("/api/devices/{device_id}/sms")
 async def send_sms(request: Request, device_id: str):
-    await _prepare_async(request, device_id, "sms_send")
+    user = await _prepare_async(request, device_id, "sms_send")
     body = await _payload(request)
-    to = str(body.get("to", "")).strip()
-    text = str(body.get("text", ""))
+    to = _text(body, "to").strip()
+    text = _text(body, "text")
     if not to:
         raise HTTPException(status_code=400, detail="no recipient")
-    return await _run_command_async(
-        request, device_id, "send_sms", {"to": to, "text": text})
+    if not text:
+        raise HTTPException(status_code=400, detail="no text")
+    return await _run_command(request, device_id, "send_sms",
+                              {"to": to, "text": text}, user)
 
 
 @router.post("/api/devices/{device_id}/ussd")
 async def ussd(request: Request, device_id: str):
-    await _prepare_async(request, device_id, "ussd")
+    user = await _prepare_async(request, device_id, "ussd")
     body = await _payload(request)
-    code = str(body.get("code", "")).strip()
+    code = _text(body, "code").strip()
     if not code:
         raise HTTPException(status_code=400, detail="no code")
-    return await _run_command_async(request, device_id, "ussd", {"code": code})
+    return await _run_command(request, device_id, "ussd", {"code": code}, user)
 
 
 @router.post("/api/devices/{device_id}/listen")
-def listen_start(request: Request, device_id: str):
-    _prepare(request, device_id, "listen")
-    return _run_command(request, device_id, "listen_start", {})
+async def listen_start(request: Request, device_id: str):
+    user = await _prepare_async(request, device_id, "listen")
+    return await _run_command(request, device_id, "listen_start", {}, user)
 
 
 @router.delete("/api/devices/{device_id}/listen")
-def listen_stop(request: Request, device_id: str):
-    _prepare(request, device_id, "listen")
-    return _run_command(request, device_id, "listen_stop", {})
+async def listen_stop(request: Request, device_id: str):
+    user = await _prepare_async(request, device_id, "listen")
+    return await _run_command(request, device_id, "listen_stop", {}, user)
 
 
 @router.get("/events")
 async def events(request: Request):
     """Live updates for the dashboard."""
-    allowed = await asyncio.to_thread(_allowed_devices, request)
+    # 401 before the stream opens, not after it has started.
+    await asyncio.to_thread(_allowed_devices, request)
 
     async def stream():
         last = ""
         while True:
             if await request.is_disconnected():
+                break
+            try:
+                # Re-checked every tick: a revoked grant, a revoked `view` or an
+                # expired session must stop the stream at once, without waiting
+                # for the browser to reconnect.
+                allowed = await asyncio.to_thread(_allowed_devices, request)
+            except HTTPException:
                 break
             rows = await asyncio.to_thread(_status_rows, request.app.state.db)
             chunk = json.dumps([
@@ -4019,7 +4159,7 @@ async def events(request: Request):
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: 8 passed. Полный набор (`python3 -m pytest tests -v`) — 46 passed.
+Expected: 14 passed. Полный набор (`python3 -m pytest tests -v`) — 52 passed.
 
 - [ ] **Step 5: Закоммитить**
 
