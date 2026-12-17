@@ -3890,12 +3890,29 @@ def test_a_grant_revoked_mid_stream_stops_the_feed(tmp_path):
         permissions.revoke_grant(conn, 2, "gw-1")
         conn.commit()
         assert next_data() == "data: []"
+
+
+def test_a_blank_sms_text_is_refused(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    # Whitespace is not a message: it would be queued and sent as nothing.
+    assert client.post("/api/devices/gw-1/sms", json={
+        "to": "+79990001122", "text": "   "}).status_code == 400
+
+
+def test_the_command_wait_does_not_hold_a_pool_thread():
+    import inspect
+
+    import app.panel_api
+    # A blocking wait wrapped in asyncio.to_thread would park a pool thread
+    # for RESULT_WAIT_SEC and starve every open stream on a two-core box.
+    assert inspect.iscoroutinefunction(app.panel_api._run_command)
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: FAILED — 15 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/400/401/403.
+Expected: FAILED — 17 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/400/401/403.
 
 - [ ] **Step 3: Реализовать**
 
@@ -4114,7 +4131,8 @@ async def send_sms(request: Request, device_id: str):
     text = _text(body, "text")
     if not to:
         raise HTTPException(status_code=400, detail="no recipient")
-    if not text:
+    # Blank after stripping is refused; the text itself is sent as typed.
+    if not text.strip():
         raise HTTPException(status_code=400, detail="no text")
     return await _run_command(request, device_id, "send_sms",
                               {"to": to, "text": text}, user)
@@ -4184,7 +4202,7 @@ async def events(request: Request):
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: 15 passed. Полный набор (`python3 -m pytest tests -v`) — 53 passed.
+Expected: 17 passed. Полный набор (`python3 -m pytest tests -v`) — 55 passed.
 
 - [ ] **Step 5: Закоммитить**
 
