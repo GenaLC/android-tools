@@ -3006,9 +3006,12 @@ git commit -m "feat: права — линии и функции по каждо
 ```python
 import hashlib
 
+from fastapi.testclient import TestClient
+
 from app.main import create_app
 from app.db import connect, migrate
 from app.hub import Hub
+from conftest import _settings
 
 
 def make_client(tmp_path):
@@ -3022,21 +3025,23 @@ def test_a_device_pairs_with_a_code(tmp_path):
     app, conn = make_client(tmp_path)
     conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line','x')")
     conn.execute("INSERT INTO pairing_codes(code, device_id, created_at, expires_at)"
-                 " VALUES('123456','gw-1',0,99999999999)")
+                 " VALUES('123456','gw-1',0,9999999999999)")
     conn.commit()
-    client = app.test_client()
+    client = TestClient(app)
     # The phone does not send a device id: the panel owns the line identity.
+    # The secret is the 32 hex characters the agent generates (128 bits), and
+    # expires_at is milliseconds — far enough ahead to outlive this test.
     response = client.post("/agent/pair", json={
-        "code": "123456", "device_secret": "s3cret",
+        "code": "123456", "device_secret": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
         "name": "Bandit-1001", "model": "Pixel 4a", "os": "13",
         "app_version": "1.4.29"})
     assert response.status_code == 200
-    assert response.get_json()["device_id"] == "gw-1"
+    assert response.json()["device_id"] == "gw-1"
 
 
 def test_a_wrong_code_is_refused(tmp_path):
     app, conn = make_client(tmp_path)
-    client = app.test_client()
+    client = TestClient(app)
     response = client.post("/agent/pair", json={
         "code": "000000", "device_secret": "s"})
     assert response.status_code == 400
@@ -3044,7 +3049,7 @@ def test_a_wrong_code_is_refused(tmp_path):
 
 def test_the_status_needs_the_secret(tmp_path):
     app, conn = make_client(tmp_path)
-    client = app.test_client()
+    client = TestClient(app)
     assert client.post("/agent/status", json={"battery": 50}).status_code == 401
 
 
@@ -3054,11 +3059,11 @@ def test_a_queued_command_is_handed_over(tmp_path):
                  (hashlib.sha256(b"s3cret".encode()).hexdigest(),))
     conn.commit()
     app.state.hub.queue_command("gw-1", "listen_start", {})
-    client = app.test_client()
+    client = TestClient(app)
     response = client.get("/agent/poll?timeout=1",
                            headers={"Authorization": "Bearer s3cret"})
     assert response.status_code == 200
-    assert response.get_json()["command"] == "listen_start"
+    assert response.json()["command"] == "listen_start"
 
 
 def test_the_status_is_stored(tmp_path):
@@ -3066,7 +3071,7 @@ def test_the_status_is_stored(tmp_path):
     conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line',?)",
                  (hashlib.sha256(b"s3cret".encode()).hexdigest(),))
     conn.commit()
-    client = app.test_client()
+    client = TestClient(app)
     response = client.post("/agent/status", json={"battery": 50},
                             headers={"Authorization": "Bearer s3cret"})
     assert response.status_code == 200
@@ -3079,7 +3084,7 @@ def test_the_status_is_stored(tmp_path):
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_agent_api.py -v`
-Expected: FAILED — `ModuleNotFoundError: No module named 'app.main'`.
+Expected: FAILED — 5 failed. `app.main` уже существует с Task 9, поэтому падения не на импорте: маршрутов `/agent/*` ещё нет, и каждый запрос отвечает 404 вместо ожидаемых 200/400/401.
 
 - [ ] **Step 3: Реализовать шину и эндпойнты**
 
@@ -3208,7 +3213,8 @@ Expected: 5 passed.
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add . && git commit -m "feat: API агента и шина команд"
+git add app/agent_api.py app/main.py tests/test_agent_api.py
+git commit -m "feat: API агента и шина команд"
 ```
 
 ---
