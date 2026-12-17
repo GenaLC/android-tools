@@ -332,13 +332,14 @@ git -c user.name="GenaLC" -c user.email="genadiyromanov02@gmail.com" \
 
 **Interfaces:**
 - Consumes: только стандартная библиотека.
-- Produces: `webhook_secret(secret_key: str) -> str` (hex, 64 символа); `set_webhook(bot_token: str, url: str, secret_token: str) -> None`; `send_message(bot_token: str, chat_id, text: str) -> None`; исключение `TelegramError` — сообщение не содержит токен; константы `API_ROOT`, `TIMEOUT_SEC`.
+- Produces: `webhook_secret(secret_key: str) -> str` (hex, 64 символа); `set_webhook(bot_token: str, url: str, secret_token: str) -> None`; `send_message(bot_token: str, chat_id, text: str) -> None`; исключение `TelegramError` — сообщение не содержит токен; любой сбой сети или ответа, включая обрыв тела (`http.client.HTTPException`), приводится к `TelegramError`; константы `API_ROOT`, `TIMEOUT_SEC`.
 
 - [ ] **Step 1: Написать падающие тесты**
 
 Создать `tests/test_telegram.py`:
 
 ```python
+import http.client
 import json
 import urllib.error
 
@@ -422,6 +423,14 @@ def test_a_refusal_from_telegram_is_an_error(monkeypatch):
         telegram.send_message("token", 42, "текст")
     assert "chat not found" in str(exc.value)
     assert "token" not in str(exc.value)
+
+
+def test_a_broken_response_is_an_error(monkeypatch):
+    _capture(monkeypatch, error=http.client.IncompleteRead(b"", 10))
+    with pytest.raises(telegram.TelegramError) as exc:
+        telegram.send_message("token", 42, "текст")
+    assert "IncompleteRead" in str(exc.value)
+    assert "token" not in str(exc.value)
 ```
 
 - [ ] **Step 2: Запустить тесты и убедиться, что они падают**
@@ -447,6 +456,7 @@ cd ~/Desktop/Minimax/fleet-console
 
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import urllib.error
@@ -485,7 +495,9 @@ def _call(bot_token: str, method: str, payload: dict) -> dict:
     except urllib.error.HTTPError as exc:
         # `from None`: исходная ошибка держит адрес запроса с токеном.
         raise TelegramError(f"{method}: HTTP {exc.code}") from None
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, OSError, ValueError,
+            http.client.HTTPException) as exc:
+        # `http.client.HTTPException` — обрыв тела ответа; в OSError не входит.
         raise TelegramError(f"{method}: {type(exc).__name__}") from None
     if not isinstance(body, dict):
         raise TelegramError(f"{method}: not an object")
@@ -514,7 +526,7 @@ def send_message(bot_token: str, chat_id, text: str) -> None:
 .venv/bin/python -m pytest tests/test_telegram.py -q
 ```
 
-Ожидание: `5 passed`.
+Ожидание: `6 passed`.
 
 - [ ] **Step 5: Прогнать весь набор**
 
@@ -522,7 +534,7 @@ def send_message(bot_token: str, chat_id, text: str) -> None:
 .venv/bin/python -m pytest tests -q
 ```
 
-Ожидание: `141 passed`.
+Ожидание: `142 passed`.
 
 - [ ] **Step 6: Закоммитить**
 
@@ -948,7 +960,7 @@ def create_app(settings: Settings | None = None, db=None, hub: Hub | None = None
 .venv/bin/python -m pytest tests -q
 ```
 
-Ожидание: `153 passed`.
+Ожидание: `154 passed`.
 
 - [ ] **Step 6: Закоммитить**
 
@@ -1493,7 +1505,7 @@ def test_a_pending_row_does_not_block_the_bootstrap_account(tmp_path):
 .venv/bin/python -m pytest tests -q
 ```
 
-Ожидание: `151 passed` (153 после Task 3, минус 12 тестов виджета, плюс 10 новых).
+Ожидание: `152 passed` (154 после Task 3, минус 12 тестов виджета, плюс 10 новых).
 
 - [ ] **Step 9: Закоммитить**
 
@@ -1557,7 +1569,7 @@ cd ~/Desktop/Minimax/fleet-console
 .venv/bin/python -m pytest tests -q
 ```
 
-Ожидание: `151 passed`.
+Ожидание: `152 passed`.
 
 ```bash
 git add README.md
