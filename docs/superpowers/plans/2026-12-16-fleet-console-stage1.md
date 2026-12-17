@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Состояние на 17.12.2026.** Задачи 0–18 выполнены и отревьюены по отдельности. Два сквозных финальных ревью вернули **FAIL**: 3 Important в приложении и 8 Important в панели, все — точечные, без переделки архитектуры. Требования к правкам закреплены отдельным документом: `docs/superpowers/plans/2026-12-17-fleet-console-stage1-final-fixes.md`. Этот план остаётся источником истины для того, что уже построено; правки по финальному ревью — в новом документе.
+
 **Goal:** Агент телеметрии в приложении «Device Tools» плюс веб-панель на VPS: карточки всех линий, роли с гранулярными правами, вход через Telegram, журнал звонков, SMS, USSD для админа, журнал действий.
 
 **Architecture:** Телефон сам выходит на панель по HTTPS (никаких входящих соединений к телефону) и держит один канал: телеметрия уходит POST-ом, команды приходят long-poll-ом, поток аудио/кадров — отдельной длинной загрузкой. Панель — FastAPI + SQLite + Jinja/HTMX, SSE для живых обновлений. Права проверяются на сервере перед каждой командой.
