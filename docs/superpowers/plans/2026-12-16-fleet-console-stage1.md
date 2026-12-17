@@ -1984,6 +1984,7 @@ git commit -m "feat(fleet): агент телеметрии в сервисе ш
 - Create: `~/Desktop/Minimax/fleet-console/app/templates/.gitkeep`
 - Create: `~/Desktop/Minimax/fleet-console/tests/conftest.py`
 - Create: `~/Desktop/Minimax/fleet-console/tests/test_db.py`
+- Create: `~/Desktop/Minimax/fleet-console/tests/test_config.py`
 
 **Interfaces:**
 - Produces:
@@ -1999,6 +2000,8 @@ git commit -m "feat(fleet): агент телеметрии в сервисе ш
 `tests/test_db.py`:
 
 ```python
+import threading
+
 from app.db import connect, migrate
 
 
@@ -2017,12 +2020,91 @@ def test_migration_is_idempotent(tmp_path):
     migrate(conn)
     migrate(conn)
     assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+
+
+def test_a_user_can_be_deleted(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    conn.execute("INSERT INTO users(id, display_name, role, created_at)"
+                 " VALUES(1, 'Admin', 'admin', 0)")
+    conn.execute("INSERT INTO users(id, display_name, role, created_at)"
+                 " VALUES(2, 'Agent', 'agent', 0)")
+    conn.execute("INSERT INTO devices(id, name, secret_hash)"
+                 " VALUES('gw-1', 'Bandit-1001', 'hash')")
+    conn.execute("INSERT INTO device_grants(user_id, device_id, granted_at,"
+                 " granted_by) VALUES(2, 'gw-1', 0, 1)")
+    conn.execute("INSERT INTO audit_log(at_ms, user_id, action)"
+                 " VALUES(0, 1, 'login')")
+    conn.commit()
+    conn.execute("DELETE FROM users WHERE id = 1")
+    conn.commit()
+    # The audit trail survives the user; the grant survives and forgets who
+    # gave it.  Without ON DELETE SET NULL the delete itself is refused.
+    assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 1
+    assert conn.execute("SELECT user_id FROM audit_log").fetchone()[0] is None
+    assert conn.execute(
+        "SELECT granted_by FROM device_grants").fetchone()[0] is None
+    assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
+
+
+def test_threads_do_not_lose_writes_through_the_app_connection(tmp_path):
+    from app.config import Settings
+    from app.hub import Hub
+    from app.main import create_app
+
+    settings = Settings(bot_token="t", bootstrap_telegram_id="1",
+                        secret_key="s", db_path=str(tmp_path / "fleet.db"),
+                        base_url="http://testserver")
+    app = create_app(settings=settings, hub=Hub())
+    errors = []
+
+    def worker(n):
+        try:
+            for i in range(25):
+                app.state.db.execute(
+                    "INSERT INTO audit_log(at_ms, action) VALUES(?, ?)",
+                    (n * 100 + i, "write"))
+                app.state.db.commit()
+        except BaseException as exc:  # the test reports whatever went wrong
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert app.state.db.execute(
+        "SELECT COUNT(*) FROM audit_log").fetchone()[0] == 100
+```
+
+`tests/test_config.py`:
+
+```python
+import pytest
+
+from app.config import Settings, load_settings
+
+
+def test_an_empty_database_path_is_refused():
+    with pytest.raises(ValueError):
+        load_settings({"FLEET_BOT_TOKEN": "t", "FLEET_SECRET_KEY": "s",
+                       "FLEET_DB_PATH": ""})
+
+
+def test_the_settings_do_not_print_their_secrets():
+    settings = Settings(bot_token="bot-token-value", bootstrap_telegram_id="1",
+                        secret_key="secret-key-value", db_path="data/fleet.db",
+                        base_url="http://127.0.0.1:8080")
+    text = repr(settings)
+    assert "bot-token-value" not in text
+    assert "secret-key-value" not in text
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
-Run: `cd ~/Desktop/Minimax/fleet-console && python3 -m pytest tests/test_db.py -v`
-Expected: FAILED — `ModuleNotFoundError: No module named 'app.db'`.
+Run: `cd ~/Desktop/Minimax/fleet-console && python3 -m pytest tests -v`
+Expected: FAILED — `ModuleNotFoundError: No module named 'app.db'` (tests/test_db.py) и `ModuleNotFoundError: No module named 'app.config'` (tests/test_config.py). `tests/conftest.py` на этом шаге ещё не создаётся: он импортирует `app.config` на уровне модуля и иначе перехватил бы падение.
 
 - [ ] **Step 3: Реализовать**
 
@@ -2030,14 +2112,16 @@ Expected: FAILED — `ModuleNotFoundError: No module named 'app.db'`.
 
 ```python
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
 class Settings:
-    bot_token: str
+    # repr=False: a traceback or a log line that renders the settings must
+    # not print the bot token or the key that signs the sessions.
+    bot_token: str = field(repr=False)
     bootstrap_telegram_id: str
-    secret_key: str
+    secret_key: str = field(repr=False)
     db_path: str
     base_url: str
     session_max_age_sec: int = 1800
@@ -2052,11 +2136,17 @@ def load_settings(env=None) -> Settings:
         raise ValueError("FLEET_BOT_TOKEN is not set")
     if not secret_key:
         raise ValueError("FLEET_SECRET_KEY is not set")
+    db_path = env.get("FLEET_DB_PATH", "data/fleet.db").strip()
+    if not db_path:
+        # An empty path makes SQLite open a private temporary database that
+        # is not even in WAL mode: the panel would start, look healthy and
+        # lose every grant and audit row on restart.
+        raise ValueError("FLEET_DB_PATH is empty")
     return Settings(
         bot_token=bot_token,
         bootstrap_telegram_id=env.get("FLEET_BOOTSTRAP_TELEGRAM_ID", "").strip(),
         secret_key=secret_key,
-        db_path=env.get("FLEET_DB_PATH", "data/fleet.db"),
+        db_path=db_path,
         base_url=env.get("FLEET_BASE_URL", "http://127.0.0.1:8080").rstrip("/"),
         session_max_age_sec=int(env.get("FLEET_SESSION_MAX_AGE", "1800")),
         bot_name=env.get("FLEET_BOT_NAME", "").strip(),
@@ -2067,6 +2157,7 @@ def load_settings(env=None) -> Settings:
 
 ```python
 import sqlite3
+import threading
 from pathlib import Path
 
 SCHEMA = Path(__file__).with_name("schema.sql")
@@ -2086,6 +2177,29 @@ def connect(path) -> sqlite3.Connection:
 def migrate(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA.read_text())
     conn.commit()
+
+
+class ThreadLocalConnection:
+    """One connection per thread to the same database file.
+
+    A single sqlite3 connection shared by several threads loses writes and
+    lets one thread's commit() land another thread's uncommitted rows, so
+    the application object hands every thread its own connection and
+    forwards the calls to it.  Callers keep writing `app.state.db.execute(…)`.
+    """
+
+    def __init__(self, path):
+        self._path = str(path)
+        self._local = threading.local()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._local.conn = connect(self._path)
+        return conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn(), name)
 ```
 
 `app/main.py` — каркас приложения. Роутеры подключаются по мере появления: Task 10
@@ -2102,7 +2216,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from .config import Settings, load_settings
-from .db import connect, migrate
+from .db import ThreadLocalConnection, migrate
 from .hub import Hub
 
 BASE_DIR = Path(__file__).parent
@@ -2113,9 +2227,11 @@ def create_app(settings: Settings | None = None, db=None, hub: Hub | None = None
     settings = settings if settings is not None else load_settings()
     app = FastAPI()
     app.state.settings = settings
-    app.state.db = db if db is not None else connect(settings.db_path)
-    if db is None:
-        migrate(app.state.db)
+    app.state.db = db if db is not None else ThreadLocalConnection(settings.db_path)
+    # Always, not only when the factory opened the database itself: a
+    # caller-supplied connection used to arrive with no tables at all, and the
+    # failure surfaced as "no such table" at the first query, not at startup.
+    migrate(app.state.db)
     app.state.hub = hub if hub is not None else Hub()
     app.state.templates = templates
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
@@ -2238,6 +2354,8 @@ def _device(conn, device_id: str = "gw-1", name: str = "Bandit-1001") -> None:
     conn.commit()
 ```
 
+`pyproject.toml` — файл не закреплён, его содержимое пишет исполнитель: `requires-python = ">=3.12"`, зависимости времени выполнения и тестов, `testpaths = ["tests"]` и **упаковка данных** — `[tool.setuptools] packages = ["app"]` плюс `package-data` для `schema.sql`, `static/*` и `templates/*`. Без этого `pip install .` собирает колесо без `schema.sql`, и установленная панель падает на первом же `migrate()` — а спецификация разворачивает панель через Docker Compose.
+
 `app/schema.sql`:
 
 ```sql
@@ -2272,7 +2390,7 @@ CREATE TABLE IF NOT EXISTS device_grants (
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     device_id  TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
     granted_at INTEGER NOT NULL,
-    granted_by INTEGER REFERENCES users(id),
+    granted_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
     PRIMARY KEY (user_id, device_id)
 );
 
@@ -2300,7 +2418,7 @@ CREATE TABLE IF NOT EXISTS device_status (
 CREATE TABLE IF NOT EXISTS audit_log (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     at_ms      INTEGER NOT NULL,
-    user_id    INTEGER REFERENCES users(id),
+    user_id    INTEGER REFERENCES users(id) ON DELETE SET NULL,
     telegram_id TEXT NOT NULL DEFAULT '',
     action     TEXT NOT NULL,
     device_id  TEXT NOT NULL DEFAULT '',
@@ -2310,8 +2428,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 - [ ] **Step 4: Убедиться, что тест проходит**
 
-Run: `python3 -m pytest tests/test_db.py -v`
-Expected: 2 passed.
+Run: `python3 -m pytest tests -v`
+Expected: 6 passed.
 
 - [ ] **Step 5: Закоммитить**
 
