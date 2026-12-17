@@ -163,7 +163,13 @@ class FleetAgent(
                     // The poll came back at once: the panel refused it, or
                     // the connection broke.  A second of quiet keeps the
                     // loop from spinning on a broken panel.
-                    clock.sleep(MIN_POLL_GAP_MS - waited)
+                    //
+                    // The wait is capped: a clock that was set back while
+                    // the agent was waiting would otherwise hold it for as
+                    // long as the clock was off — an hour, for an hour that
+                    // was corrected.
+                    val pause = (MIN_POLL_GAP_MS - waited).coerceIn(0L, MIN_POLL_GAP_MS)
+                    clock.sleep(pause)
                 }
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()

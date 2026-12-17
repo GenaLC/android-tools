@@ -1037,9 +1037,9 @@ class MainActivity : AppCompatActivity() {
                     // panel has already given the secret away, so a process
                     // that dies right here would leave the phone with
                     // nothing and no way back without an administrator.
-                    val saved = FleetSettings.save(
-                        this, url, deviceId, secret, name,
-                        enabled = enabledAtStart, durable = true
+                    // A refused write is taken back by savePairing itself.
+                    val saved = FleetSettings.savePairing(
+                        this, url, deviceId, secret, name, enabled = enabledAtStart
                     )
                     if (!saved) {
                         runOnUiThread {

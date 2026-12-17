@@ -149,8 +149,16 @@ class FleetAgentTest {
      */
     private class FakeClock : AgentClock {
         var now = 0L
+
+        /** Every wait the agent did, in millis. */
+        val sleeps = mutableListOf<Long>()
+
         override fun nowMs(): Long = now
-        override fun sleep(ms: Long) { now += ms }
+
+        override fun sleep(ms: Long) {
+            sleeps += ms
+            now += ms
+        }
     }
 
     /** A command that waits in the panel's queue for its turn. */
@@ -183,13 +191,19 @@ class FleetAgentTest {
         /** Whether every poll comes back empty at once. */
         var broken = false
 
+        /** How far the clock of the phone is set back during the first poll. */
+        var clockJumpBackMs = 0L
+
         fun queueCommand(atMs: Long, command: String) {
             waiting += Queued(atMs, command)
         }
 
         override fun pollCommand(timeoutMs: Int): String? {
             pollTimes += clock.now
-            if (broken) return null
+            if (broken) {
+                jumpClockBack()
+                return null
+            }
             val next = waiting.firstOrNull()
             if (next != null && next.atMs <= clock.now + timeoutMs) {
                 clock.now = maxOf(clock.now, next.atMs)
@@ -197,7 +211,15 @@ class FleetAgentTest {
                 return next.command
             }
             clock.now += timeoutMs
+            jumpClockBack()
             return null
+        }
+
+        /** The clock of the phone is set back while the agent is waiting. */
+        private fun jumpClockBack() {
+            if (clockJumpBackMs <= 0) return
+            clock.now -= clockJumpBackMs
+            clockJumpBackMs = 0
         }
 
         override fun postStatus(json: String): Boolean {
@@ -308,6 +330,29 @@ class FleetAgentTest {
         panel.pollTimes.zipWithNext { earlier, later ->
             assertTrue("two polls ${later - earlier} ms apart", later - earlier >= 1_000)
         }
+    }
+
+    @Test
+    fun `a clock that is set back does not hold the agent for an hour`() {
+        val clock = FakeClock()
+        val panel = FakePanel(clock)
+        panel.broken = true
+        // The clock of the phone is set back an hour while the agent waits
+        // for the panel.
+        panel.clockJumpBackMs = 3_600_000
+        val agent = agent(clock, panel, RecordingHost(clock))
+        agent.markRunning()
+        agent.runLoop { clock.now < 10_000 }
+        // The wait between two polls is a second — and not an hour, however
+        // far the clock was set back.
+        clock.sleeps.forEach { pause ->
+            assertTrue("the agent waited ${pause} ms", pause <= 1_000)
+        }
+        // The agent keeps asking the panel all the same.
+        assertTrue(
+            "the panel was polled ${panel.pollTimes.size} times",
+            panel.pollTimes.size >= 5
+        )
     }
 
     // ── What the agent tells the panel ──

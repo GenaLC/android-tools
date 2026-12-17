@@ -417,9 +417,7 @@ class GatewayService : Service(), FleetHost {
             if (fleetGone) return
             try {
                 val fleet = FleetSettings.load(this)
-                val wanted = fleet.enabled &&
-                    fleet.serverUrl.isNotBlank() &&
-                    fleet.deviceSecret.isNotBlank()
+                val wanted = fleet.agentWanted
                 if (!wanted) {
                     stopFleetAgent()
                     return
