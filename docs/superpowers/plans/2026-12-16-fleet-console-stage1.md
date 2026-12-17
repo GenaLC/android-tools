@@ -2522,7 +2522,10 @@ git init && git add . && git commit -m "feat: каркас панели — ко
 import hashlib
 import hmac
 
+from fastapi.testclient import TestClient
+
 from app import auth
+from conftest import _app
 
 
 def telegram_fields(bot_token: str, telegram_id: str = "42"):
@@ -2583,14 +2586,14 @@ def test_two_telegram_accounts_can_belong_to_one_agent(tmp_path):
 
 def test_the_login_endpoint_refuses_a_bad_signature(tmp_path):
     app, conn = _app(tmp_path)
-    client = app.test_client()
+    client = TestClient(app)
     response = client.post("/auth/telegram", data={"id": "42", "hash": "0" * 64})
     assert response.status_code == 400
 
 
 def test_an_unlinked_account_comes_back_to_the_login_page(tmp_path):
     app, conn = _app(tmp_path)
-    client = app.test_client()
+    client = TestClient(app)
     fields = telegram_fields(app.state.settings.bot_token, telegram_id="778")
     response = client.post("/auth/telegram", data=fields, follow_redirects=False)
     assert response.status_code == 303
@@ -2792,7 +2795,8 @@ Expected: 8 passed.
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add . && git commit -m "feat: вход через Telegram и привязка аккаунтов"
+git add app/auth.py app/templates/login.html app/main.py tests/test_auth.py
+git commit -m "feat: вход через Telegram и привязка аккаунтов"
 ```
 
 ---
