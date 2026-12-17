@@ -2927,6 +2927,13 @@ def test_an_agent_may_not_use_the_admin_functions(tmp_path):
     assert not permissions.may(conn, 2, "gw-1", "remote_screen")
 
 
+def test_an_admin_only_function_stays_refused_even_when_granted(tmp_path):
+    conn = conn_with_admin(tmp_path)
+    permissions.set_grant(conn, 2, "gw-1", 1)
+    permissions.set_capability(conn, 2, "ussd", True)
+    assert not permissions.may(conn, 2, "gw-1", "ussd")
+
+
 def test_an_agent_needs_the_line_granted(tmp_path):
     conn = conn_with_admin(tmp_path)
     permissions.set_grant(conn, 2, "gw-1", 1)
@@ -2991,6 +2998,10 @@ def may(conn, user_id: int, device_id: str, capability: str) -> bool:
         return False
     if is_admin(conn, user_id):
         return True
+    if capability in ADMIN_ONLY:
+        # USSD, the remote screen and access management are the
+        # administrator's alone, whatever the capability table says.
+        return False
     if not has_line(conn, user_id, device_id):
         return False
     return has_capability(conn, user_id, capability)
@@ -3034,7 +3045,7 @@ def revoke_grant(conn, user_id: int, device_id: str) -> None:
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_permissions.py -v`
-Expected: 5 passed.
+Expected: 6 passed.
 
 - [ ] **Step 5: Закоммитить**
 
@@ -3835,6 +3846,10 @@ Expected: FAILED — 3 failed. Маршрутов `/admin/*` ещё нет, по
 
 **Каждый эндпойнт обязан делать `conn.commit()`** — закреплённый тест читает
 результат через собственное соединение сразу после ответа.
+
+Форма возможностей в `admin.html` не предлагает `permissions.ADMIN_ONLY`
+(`ussd`, `remote_screen`, `manage`) для агентов: `permissions.may()` откажет в
+любом случае, и выданная галочка была бы ложью.
 
 В `app/main.py`, в `create_app`:
 
