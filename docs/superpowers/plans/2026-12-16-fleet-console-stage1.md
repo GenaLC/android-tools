@@ -2952,7 +2952,7 @@ def test_the_visible_lines_are_the_granted_ones(tmp_path):
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_permissions.py -v`
-Expected: FAILED — `ModuleNotFoundError: No module named 'app.permissions'`.
+Expected: FAILED — `ImportError: cannot import name 'permissions' from 'app'` (тест делает `from app import permissions`, а модуля ещё нет).
 
 - [ ] **Step 3: Реализовать**
 
