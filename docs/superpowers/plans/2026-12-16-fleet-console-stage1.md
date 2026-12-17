@@ -3865,12 +3865,37 @@ def test_an_agent_without_a_grant_cannot_probe_for_lines(tmp_path):
     admin = TestClient(app)
     admin.cookies.set("fleet-session", _session_for(app, 1))
     assert admin.get("/api/devices/gw-9").status_code == 404
+
+
+def test_a_grant_revoked_mid_stream_stops_the_feed(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    conn.execute("INSERT INTO device_status(device_id, payload, collected_at)"
+                 " VALUES('gw-1','{\"battery\":63}',1)")
+    conn.commit()
+    with client.stream("GET", "/events") as stream:
+        # One iterator for the whole response: httpx refuses a second one.
+        lines = stream.iter_lines()
+
+        def next_data():
+            """The next real SSE line; the protocol also emits blank ones."""
+            for line in lines:
+                if line:
+                    return line
+            raise AssertionError("the stream ended")
+
+        assert "gw-1" in next_data()
+        # The tab stays open; only the grant goes away.  The next tick must
+        # notice without waiting for the browser to reconnect.
+        permissions.revoke_grant(conn, 2, "gw-1")
+        conn.commit()
+        assert next_data() == "data: []"
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: FAILED — 14 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/400/401/403.
+Expected: FAILED — 15 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/400/401/403.
 
 - [ ] **Step 3: Реализовать**
 
@@ -4159,7 +4184,7 @@ async def events(request: Request):
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: 14 passed. Полный набор (`python3 -m pytest tests -v`) — 52 passed.
+Expected: 15 passed. Полный набор (`python3 -m pytest tests -v`) — 53 passed.
 
 - [ ] **Step 5: Закоммитить**
 
