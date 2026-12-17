@@ -2076,6 +2076,44 @@ def test_threads_do_not_lose_writes_through_the_app_connection(tmp_path):
     assert errors == []
     assert app.state.db.execute(
         "SELECT COUNT(*) FROM audit_log").fetchone()[0] == 100
+
+
+def test_threads_do_not_lose_writes_through_a_supplied_connection(tmp_path):
+    from app.config import Settings
+    from app.hub import Hub
+    from app.main import create_app
+
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    settings = Settings(bot_token="t", bootstrap_telegram_id="1",
+                        secret_key="s", db_path=str(tmp_path / "fleet.db"),
+                        base_url="http://testserver")
+    # Seeded and deliberately not committed: the factory commits what the
+    # caller handed in, so the app's own connections can see it.
+    conn.execute("INSERT INTO audit_log(at_ms, action) VALUES(0, 'seed')")
+    app = create_app(settings=settings, db=conn, hub=Hub())
+    errors = []
+
+    def worker(n):
+        try:
+            for i in range(25):
+                app.state.db.execute(
+                    "INSERT INTO audit_log(at_ms, action) VALUES(?, ?)",
+                    (n * 100 + i, "write"))
+                app.state.db.commit()
+        except BaseException as exc:  # the test reports whatever went wrong
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    # The caller's connection sees the app's writes; the app sees the seed.
+    assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 101
+    assert app.state.db.execute(
+        "SELECT COUNT(*) FROM audit_log").fetchone()[0] == 101
 ```
 
 `tests/test_config.py`:
@@ -2179,6 +2217,18 @@ def migrate(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def database_path(conn) -> str | None:
+    """The file a connection points at, or None for an in-memory database."""
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    file = row[2] if len(row) > 2 else ""
+    return file or None
+
+
 class ThreadLocalConnection:
     """One connection per thread to the same database file.
 
@@ -2216,7 +2266,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from .config import Settings, load_settings
-from .db import ThreadLocalConnection, migrate
+from .db import ThreadLocalConnection, database_path, migrate
 from .hub import Hub
 
 BASE_DIR = Path(__file__).parent
@@ -2227,7 +2277,16 @@ def create_app(settings: Settings | None = None, db=None, hub: Hub | None = None
     settings = settings if settings is not None else load_settings()
     app = FastAPI()
     app.state.settings = settings
-    app.state.db = db if db is not None else ThreadLocalConnection(settings.db_path)
+    if db is None:
+        app.state.db = ThreadLocalConnection(settings.db_path)
+    else:
+        # A connection handed in by a test must not be shared with the worker
+        # threads that run the sync endpoints: the app opens its own
+        # connections to the same file.  Committing first makes whatever the
+        # caller has seeded visible to them.
+        db.commit()
+        path = database_path(db)
+        app.state.db = ThreadLocalConnection(path) if path else db
     # Always, not only when the factory opened the database itself: a
     # caller-supplied connection used to arrive with no tables at all, and the
     # failure surfaced as "no such table" at the first query, not at startup.
@@ -2429,7 +2488,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests -v`
-Expected: 6 passed.
+Expected: 7 passed.
 
 - [ ] **Step 5: Закоммитить**
 
