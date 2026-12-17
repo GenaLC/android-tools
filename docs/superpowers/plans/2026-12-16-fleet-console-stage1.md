@@ -4895,7 +4895,11 @@ git commit -m "fix: лимит попыток привязки — счётчи�
    @BotFather отправьте `/setdomain` и укажите домен панели: без привязки
    домена к боту виджет входа не работает
    (https://core.telegram.org/widgets/login-legacy, «Linking your domain to
-   the bot»).
+   the bot»). Виджет архивный: бот должен оставаться на старом виджете —
+   после переключения бота на «Telegram Login» (OpenID Connect) старый
+   виджет показывает «Bot domain invalid» и вход не работает. Имя в
+   `FLEET_BOT_NAME` обязано совпадать с `username` бота, чей токен лежит в
+   `FLEET_BOT_TOKEN`.
 4. fail2ban: `cp deploy/fail2ban/filter.conf /etc/fail2ban/filter.d/fleet.conf && cp deploy/fail2ban/jail.conf /etc/fail2ban/jail.d/fleet.conf && systemctl reload fail2ban`
    — файлы копируются поимённо: `*.conf` утащил бы `jail.conf` в `filter.d/`.
 5. Бэкап: `sqlite3 data/fleet.db ".backup /var/backups/fleet-$(date +%F).db"`
@@ -4939,6 +4943,10 @@ README уже закоммичен, но развёртывание по нем�
   `/login` не рисуется (проверено: `app/templates/login.html:7` подставляет
   `settings.bot_name`, а `app/config.py:15,39` даёт по умолчанию `""`);
 - не сказано про `/setdomain` в @BotFather, без которого виджет не работает;
+- не сказано, что виджет архивный: бот должен оставаться на старом виджете
+  (после переключения бота на «Telegram Login» старый виджет показывает
+  «Bot domain invalid»), а имя в `FLEET_BOT_NAME` обязано совпадать с
+  `username` бота из `FLEET_BOT_TOKEN`;
 - «поменяйте её в двух местах» неверно: в `deploy/docker-compose.yml` четыре
   литерала (`subnet`, `ipv4_address` у `caddy`, `ipv4_address` у `app`,
   `--forwarded-allow-ips`), и статические адреса обязаны лежать внутри новой
