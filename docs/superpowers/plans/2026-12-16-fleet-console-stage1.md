@@ -2539,7 +2539,12 @@ string**: это видно в исходнике `https://telegram.org/js/teleg
    функцию `onTelegramAuth(user)`, которая создаёт скрытую форму
    `method="post" action="/auth/telegram"` ровно из полей объекта `user`
    (каждое поле — свой `<input type="hidden">`) и отправляет её. Ответ 303
-   браузер проходит сам, `fetch` и разбор ответа не нужны.
+   браузер проходит сам, `fetch` и разбор ответа не нужны. Форма
+   прикрепляется к `document.body`, а если его ещё нет — к
+   `document.documentElement`: тег виджета стоит в `<head>` как
+   `<script async>`, поэтому при возврате по `tgAuthResult` функция может
+   быть вызвана до появления `<body>`, и `document.body.appendChild` на
+   `null` бросил бы `TypeError` — вход молча не сработал бы.
 2. **Ни одного лишнего поля в форме.** Подпись считается по всем полям, кроме
    `hash`, поэтому любое добавленное поле (в том числе CSRF-токен и кнопка с
    `name`) ломает подпись. Значения отправляются как есть.
@@ -2559,6 +2564,23 @@ string**: это видно в исходнике `https://telegram.org/js/teleg
 cd ~/Desktop/Minimax/fleet-console
 git add app/templates/login.html tests/test_auth.py
 git commit -m "fix: вход через Telegram — виджет отдаёт данные POST-ом"
+```
+
+**Раунд правок 1 (добавлен 17.12.2026 — по итогам ревью):**
+
+`app/templates/login.html` — `document.body.appendChild(form)` падает с
+`TypeError`, если виджет вызвал функцию до появления `<body>`: тег виджета
+стоит в `<head>` как `<script async>`, а при возврате по `tgAuthResult` вызов
+синхронный, и `document.body` в этот момент может быть `null`. Форма не
+создаётся и не отправляется — вход молча не происходит, тот же класс дефекта,
+который эта правка чинит. Прикрепить форму к `document.body`, а если его ещё
+нет — к `document.documentElement`. Больше ничего не трогать: маршрут, тесты и
+остальные файлы остаются как есть.
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add app/templates/login.html
+git commit -m "fix: вход — форма не падает, если body ещё не создан"
 ```
 
 - [ ] **Step 1: Написать падающий тест**
