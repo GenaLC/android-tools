@@ -2972,7 +2972,8 @@ Expected: 5 passed.
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add . && git commit -m "feat: права — линии и функции по каждому агенту"
+git add app/permissions.py tests/test_permissions.py
+git commit -m "feat: права — линии и функции по каждому агенту"
 ```
 
 ---
