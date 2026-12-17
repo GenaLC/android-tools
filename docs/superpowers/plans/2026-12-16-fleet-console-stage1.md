@@ -3158,12 +3158,44 @@ def test_the_status_is_stored(tmp_path):
                        ).fetchone()
     assert row is not None
     assert "50" in row["payload"]
+
+
+def test_pairing_stores_what_the_phone_reports_about_itself(tmp_path):
+    app, conn = make_client(tmp_path)
+    conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line','x')")
+    conn.execute("INSERT INTO pairing_codes(code, device_id, created_at, expires_at)"
+                 " VALUES('123456','gw-1',0,9999999999999)")
+    conn.commit()
+    client = TestClient(app)
+    response = client.post("/agent/pair", json={
+        "code": "123456", "device_secret": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "name": "Bandit-1001", "model": "Pixel 4a", "os": "13",
+        "app_version": "1.4.29"})
+    assert response.status_code == 200
+    row = conn.execute("SELECT name, model, os_version, app_version FROM devices"
+                       " WHERE id = 'gw-1'").fetchone()
+    assert row["model"] == "Pixel 4a"
+    assert row["os_version"] == "13"
+    assert row["app_version"] == "1.4.29"
+    # The administrator named the line; the phone does not rename it.
+    assert row["name"] == "Line"
+
+
+def test_a_malformed_poll_timeout_is_refused(tmp_path):
+    app, conn = make_client(tmp_path)
+    conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line',?)",
+                 (hashlib.sha256(b"s3cret").hexdigest(),))
+    conn.commit()
+    client = TestClient(app)
+    response = client.get("/agent/poll?timeout=abc",
+                           headers={"Authorization": "Bearer s3cret"})
+    assert response.status_code == 400
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_agent_api.py -v`
-Expected: FAILED — 5 failed. `app.main` уже существует с Task 9, поэтому падения не на импорте: маршрутов `/agent/*` ещё нет, и каждый запрос отвечает 404 вместо ожидаемых 200/400/401.
+Expected: FAILED — 7 failed. `app.main` уже существует с Task 9, поэтому падения не на импорте: маршрутов `/agent/*` ещё нет, и каждый запрос отвечает 404 вместо ожидаемых 200/400/401.
 
 - [ ] **Step 3: Реализовать шину и эндпойнты**
 
@@ -3213,8 +3245,14 @@ async def pair(request: Request):
     if len(secret) < 16:
         raise HTTPException(status_code=400, detail="bad secret")
     digest = hashlib.sha256(secret.encode()).hexdigest()
-    conn.execute("UPDATE devices SET secret_hash = ?, paired_at = ? WHERE id = ?",
-                 (digest, now, row["device_id"]))
+    # The phone reports what it is; the agent never calls /agent/hello, so
+    # this is the only place those columns get filled.  The line's name stays
+    # as the administrator typed it — the phone does not rename the line.
+    conn.execute(
+        "UPDATE devices SET secret_hash = ?, paired_at = ?, model = ?,"
+        " os_version = ?, app_version = ? WHERE id = ?",
+        (digest, now, str(body.get("model", "")), str(body.get("os", "")),
+         str(body.get("app_version", "")), row["device_id"]))
     conn.execute("UPDATE pairing_codes SET used_at = ? WHERE code = ?", (now, code))
     conn.commit()
     return {"device_id": row["device_id"]}
@@ -3255,7 +3293,10 @@ async def status(request: Request):
 def poll(request: Request):
     """Wait for a command.  Empty answer means: nothing to do."""
     device_id = _device_by_secret(request)
-    timeout = min(float(request.query_params.get("timeout", 25)), 60)
+    try:
+        timeout = min(float(request.query_params.get("timeout", 25)), 60)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad timeout")
     command = request.app.state.hub.take_command(device_id, timeout)
     if command is None:
         return Response(status_code=204)
@@ -3286,7 +3327,7 @@ def stream(request: Request):
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_agent_api.py -v`
-Expected: 5 passed.
+Expected: 7 passed.
 
 - [ ] **Step 5: Закоммитить**
 
