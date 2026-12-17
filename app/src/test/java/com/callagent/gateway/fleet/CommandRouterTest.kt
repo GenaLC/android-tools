@@ -58,4 +58,20 @@ class CommandRouterTest {
         assertTrue(CommandRouter.parse("send_sms", """{"to":null,"text":"hi"}""") is Parsed.Err)
         assertTrue(CommandRouter.parse("text", """{"text":null}""") is Parsed.Err)
     }
+
+    @Test
+    fun `the journal limit is kept inside its bounds`() {
+        // The panel asks for the journal in stage 1 already, so the limit
+        // has to be inside 1..500 whatever the panel sends.
+        assertEquals(500, journalLimit("""{"limit":9999}"""))
+        assertEquals(500, journalLimit("""{"limit":500}"""))
+        assertEquals(1, journalLimit("""{"limit":0}"""))
+        assertEquals(1, journalLimit("""{"limit":-5}"""))
+        assertEquals(100, journalLimit("{}"))
+    }
+
+    private fun journalLimit(args: String): Int =
+        (CommandRouter.parse("journal", args) as Parsed.Ok).command.let {
+            (it as FleetCommand.Journal).limit
+        }
 }

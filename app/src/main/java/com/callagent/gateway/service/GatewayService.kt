@@ -37,6 +37,7 @@ import com.callagent.gateway.fleet.FleetClient
 import com.callagent.gateway.fleet.FleetHost
 import com.callagent.gateway.fleet.FleetSettings
 import com.callagent.gateway.fleet.TelemetryCollector
+import com.callagent.gateway.fleet.UssdOutcome
 import com.callagent.gateway.gsm.GsmCallManager
 import com.callagent.gateway.net.StunClient
 import com.callagent.gateway.sip.SipClient
@@ -1383,16 +1384,18 @@ class GatewayService : Service(), FleetHost {
      * The operator answers on the main thread, so the answer has to be
      * waited for: the agent's own thread waits on a latch, ten seconds
      * long.  A modem that stays silent must not hold the agent for ever,
-     * so the wait is bounded — the panel gets an empty answer rather than
-     * a hang, and the agent carries on.
+     * so the wait is bounded — and the panel is told that nobody answered,
+     * rather than being given an empty answer it would read as one.
      *
      * This is the panel's way in; the one above is the UI's, and they are
      * different methods: the UI's broadcasts its answer, this one returns
      * it to whoever asked.
      */
-    override fun sendUssd(code: String): String {
+    override fun sendUssd(code: String): UssdOutcome {
         val prepared = UssdRequest.prepare(code)
-        if (prepared is UssdRequest.Prepared.Refused) return prepared.reason.describe()
+        if (prepared is UssdRequest.Prepared.Refused) {
+            return UssdOutcome.Failed(prepared.reason.describe())
+        }
         val ready = (prepared as UssdRequest.Prepared.Ready).code
         val subId = resolveSubscription(null, null)
         val latch = CountDownLatch(1)
@@ -1402,14 +1405,19 @@ class GatewayService : Service(), FleetHost {
             if (problem == null) response = answer ?: "" else failure = problem.describe()
             latch.countDown()
         }
-        try {
+        val answered = try {
             latch.await(USSD_TIMEOUT_SEC, TimeUnit.SECONDS)
         } catch (e: InterruptedException) {
             // The agent is being stopped: say so and let it go.
             Thread.currentThread().interrupt()
-            return ""
+            return UssdOutcome.Failed("the request was interrupted")
         }
-        return if (failure.isEmpty()) response else failure
+        if (!answered) {
+            // The modem stayed silent.  It is not an answer of the operator,
+            // and the panel must not be told that it is.
+            return UssdOutcome.Failed("the operator did not answer in $USSD_TIMEOUT_SEC s")
+        }
+        return if (failure.isEmpty()) UssdOutcome.Answer(response) else UssdOutcome.Failed(failure)
     }
 
     /**

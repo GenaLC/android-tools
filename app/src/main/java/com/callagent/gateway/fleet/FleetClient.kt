@@ -1,5 +1,6 @@
 package com.callagent.gateway.fleet
 
+import android.util.Log
 import com.callagent.gateway.sip.SipTrust
 import org.json.JSONObject
 import java.io.InputStream
@@ -13,8 +14,12 @@ import javax.net.ssl.HttpsURLConnection
  * Plain HTTPS: the same client the update check uses, with the panel's
  * certificate trusted the way SIP's is — through [SipTrust], so an imported
  * private CA works for both.
+ *
+ * The three calls the agent makes are open, so that a test can stand a
+ * panel of its own in front of the agent and watch what it does with the
+ * answers.
  */
-class FleetClient(
+open class FleetClient(
     private val baseUrl: String,
     private var deviceId: String,
     private val deviceSecret: String,
@@ -59,18 +64,34 @@ class FleetClient(
                 """"app_version":${JSONObject.quote(appVersion)}}"""
         ).isNotEmpty()
 
-    fun postStatus(json: String): Boolean = post("/agent/status", json).isNotEmpty()
+    open fun postStatus(json: String): Boolean = post("/agent/status", json).isNotEmpty()
 
-    fun postResult(json: String): Boolean = post("/agent/result", json).isNotEmpty()
+    open fun postResult(json: String): Boolean = post("/agent/result", json).isNotEmpty()
 
-    /** The next command, or null when the panel had none. */
-    fun pollCommand(timeoutMs: Int): String? {
+    /**
+     * The next command, or null when the panel had none.
+     *
+     * Null is the answer in three cases, and they are told apart in the
+     * log: the panel had nothing for the device, the panel refused the
+     * device (401 — it was revoked, or the secret does not match), and the
+     * connection broke.  The last two are worth a word: a phone that was
+     * revoked must not ask the panel every half-minute in silence.
+     */
+    open fun pollCommand(timeoutMs: Int): String? {
         val connection = open("/agent/poll?timeout=" + (timeoutMs / 1000), timeoutMs + 5000)
-            ?: return null
+        if (connection == null) {
+            Log.w(TAG, "poll failed: the panel could not be reached")
+            return null
+        }
         return try {
+            if (connection.responseCode == 401) {
+                Log.w(TAG, "poll refused: the panel does not know this device")
+                return null
+            }
             val text = connection.inputStream.bufferedReader().readText().trim()
             if (text.isEmpty()) null else text
         } catch (e: Exception) {
+            Log.w(TAG, "poll failed: ${e.message}")
             null
         } finally {
             connection.disconnect()
@@ -89,6 +110,10 @@ class FleetClient(
     }
 
     fun close() {}
+
+    private companion object {
+        const val TAG = "FleetClient"
+    }
 
     private fun post(path: String, body: String): String {
         val connection = open(path, timeoutMs) ?: return ""

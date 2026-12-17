@@ -1,6 +1,22 @@
 package com.callagent.gateway.fleet
 
 /**
+ * What a USSD request came back with.
+ *
+ * The operator's answer and the refusal of the request are two different
+ * things, and the panel has to be able to tell them apart: a refusal that
+ * looks like an answer is a phone that did nothing but says it did.
+ */
+sealed class UssdOutcome {
+
+    /** The operator answered. */
+    data class Answer(val text: String) : UssdOutcome()
+
+    /** The request did not get through, or nobody answered in time. */
+    data class Failed(val reason: String) : UssdOutcome()
+}
+
+/**
  * What the agent is allowed to ask of the phone.
  *
  * The agent holds no Context and no radio of its own: everything it needs
@@ -27,6 +43,6 @@ interface FleetHost {
     /** Send a message; answers with the id of the queued message. */
     fun sendSms(to: String, text: String): String
 
-    /** Run a USSD code; answers with what the operator said. */
-    fun sendUssd(code: String): String
+    /** Run a USSD code; answers with what the operator said, or why not. */
+    fun sendUssd(code: String): UssdOutcome
 }

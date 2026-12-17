@@ -18,7 +18,8 @@ import org.json.JSONObject
 class FleetAgent(
     private val telemetry: TelemetrySource,
     private val host: FleetHost,
-    private val client: FleetClient?
+    private val client: FleetClient?,
+    private val clock: AgentClock = SystemAgentClock()
 ) {
 
     @Volatile private var started = false
@@ -31,11 +32,37 @@ class FleetAgent(
     companion object {
         private const val TAG = "FleetAgent"
 
-        /** How often the device reports what it is doing. */
+        /**
+         * How often the device reports what it is doing.
+         *
+         * It is the period between two reports, counted on the clock and not
+         * on the turns of the loop: a report goes out every thirty seconds
+         * whether the loop was busy with a command or not.
+         */
         private const val STATUS_INTERVAL_MS = 30_000L
 
-        /** How long to wait for a command before looking around again. */
+        /**
+         * How long a poll may wait for a command before it gives the panel
+         * back and asks again.
+         */
         private const val POLL_TIMEOUT_MS = 25_000
+
+        /**
+         * The shortest a poll may be.
+         *
+         * The client divides the timeout by a thousand and cuts it off, so a
+         * timeout under a second would reach the panel as zero.
+         */
+        private const val MIN_POLL_TIMEOUT_MS = 1_000
+
+        /**
+         * The shortest pause between two polls.
+         *
+         * A poll that comes back at once means the panel refused it, or the
+         * connection broke.  The agent waits a second before it asks again,
+         * so a broken panel cannot spin the loop.
+         */
+        private const val MIN_POLL_GAP_MS = 1_000L
 
         /**
          * The panel's answer to a journal command.  The entries are already
@@ -52,8 +79,9 @@ class FleetAgent(
 
     fun start() {
         if (started) return
-        started = true
-        worker = Thread({ loop() }, "fleet-agent").apply { isDaemon = true; start() }
+        markRunning()
+        worker = Thread({ runLoop { !Thread.currentThread().isInterrupted } }, "fleet-agent")
+            .apply { isDaemon = true; start() }
     }
 
     fun stop() {
@@ -63,13 +91,24 @@ class FleetAgent(
         connected = false
     }
 
+    /**
+     * Put the agent into the running state without a thread behind it.
+     *
+     * [start] does this before it puts the loop on a thread.  A test that
+     * drives the loop itself calls it, so the agent answers as it would when
+     * it runs for real.
+     */
+    internal fun markRunning() {
+        started = true
+    }
+
     fun statusLine(): String = when {
         !running -> "Off"
         connected -> "Connected"
         else -> "Waiting for the panel"
     }
 
-    /** One pass of the loop, exposed so a test can drive it. */
+    /** One report, exposed so a test can drive it. */
     fun tick() {
         if (!started) return
         val link = client
@@ -77,32 +116,78 @@ class FleetAgent(
             connected = false
             return
         }
-        try {
+        connected = try {
             sendStatus()
-            connected = true
         } catch (e: Throwable) {
             Log.w(TAG, "status failed: ${e.message}")
-            connected = false
+            false
         }
     }
 
-    private fun loop() {
-        while (!Thread.currentThread().isInterrupted) {
+    /**
+     * The agent's loop.
+     *
+     * Two things run in it, and each of them keeps its own pace.  The
+     * report goes out every [STATUS_INTERVAL_MS] by the clock, whether the
+     * loop was busy with a command or not.  The poll asks the panel for a
+     * command as long as there is time for it, and a command that came is
+     * handled at once — the next poll follows right after it, because the
+     * panel may have more.
+     *
+     * The poll never outlasts the next report: it waits for the time that is
+     * left, so a report is never late because a poll was slow.
+     *
+     * [keepGoing] says when the loop is over: the thread [start] creates runs
+     * it until it is interrupted, and a test runs it with a fake clock and a
+     * rule of its own, so the timings of the loop can be checked without
+     * waiting for them.
+     */
+    internal fun runLoop(keepGoing: () -> Boolean) {
+        var nextStatusAt = 0L
+        while (keepGoing()) {
             try {
-                tick()
-                val command = client?.pollCommand(POLL_TIMEOUT_MS)
-                if (command != null) handle(command)
-                Thread.sleep(STATUS_INTERVAL_MS)
+                if (clock.nowMs() >= nextStatusAt) {
+                    tick()
+                    nextStatusAt = clock.nowMs() + STATUS_INTERVAL_MS
+                }
+                val left = nextStatusAt - clock.nowMs()
+                val timeout = minOf(POLL_TIMEOUT_MS.toLong(), left)
+                    .coerceAtLeast(MIN_POLL_TIMEOUT_MS.toLong())
+                    .toInt()
+                val askedAt = clock.nowMs()
+                val command = client?.pollCommand(timeout)
+                val waited = clock.nowMs() - askedAt
+                if (command != null) {
+                    handle(command)
+                } else if (waited < MIN_POLL_GAP_MS) {
+                    // The poll came back at once: the panel refused it, or
+                    // the connection broke.  A second of quiet keeps the
+                    // loop from spinning on a broken panel.
+                    clock.sleep(MIN_POLL_GAP_MS - waited)
+                }
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
+                return
             } catch (e: Throwable) {
                 Log.w(TAG, "agent pass failed: ${e.message}")
-                try { Thread.sleep(5_000) } catch (i: InterruptedException) { return }
+                try {
+                    clock.sleep(5_000)
+                } catch (i: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return
+                }
             }
         }
     }
 
-    private fun sendStatus() {
+    /**
+     * Send the report; answers whether the panel took it.
+     *
+     * The answer is the truth about the connection: a panel that refused
+     * the report does not have this phone, and the status line must not say
+     * otherwise.
+     */
+    private fun sendStatus(): Boolean {
         val (percent, charging) = telemetry.battery()
         val status = FleetStatus(
             deviceId = telemetry.deviceId(),
@@ -118,7 +203,7 @@ class FleetAgent(
             onlineSinceMs = host.onlineSinceMs(),
             collectedAtMs = System.currentTimeMillis()
         )
-        client?.postStatus(FleetStatusJson.toJson(status))
+        return client?.postStatus(FleetStatusJson.toJson(status)) ?: false
     }
 
     /** Run one command; a failure is reported, never thrown. */
@@ -139,7 +224,29 @@ class FleetAgent(
                 )
             }
         } catch (e: Throwable) {
+            // The command failed on the phone.  The panel waits ten seconds
+            // for the answer and calls the phone silent when it does not
+            // come, so the failure has to be told: an administrator who
+            // repeats the command must not send the message twice.
             Log.w(TAG, "command failed: ${e.message}")
+            client?.postResult(
+                """{"ok":false,"error":${JSONObject.quote(reasonOf(e))}}"""
+            )
+        }
+    }
+
+    /**
+     * Why a command failed, in words the panel can show.
+     *
+     * The message of the failure is the best of it there is — but it may be
+     * empty, and a reason that says nothing is no reason at all.
+     */
+    private fun reasonOf(e: Throwable): String {
+        val message = e.message?.trim()
+        return if (!message.isNullOrEmpty()) {
+            message
+        } else {
+            "the command failed (${e.javaClass.simpleName})"
         }
     }
 
@@ -150,14 +257,29 @@ class FleetAgent(
                 client?.postResult("""{"ok":true,"id":${JSONObject.quote(id)}}""")
             }
             is FleetCommand.Ussd -> {
-                val response = host.sendUssd(command.code)
-                client?.postResult("""{"ok":true,"response":${JSONObject.quote(response)}}""")
+                // The answer of the operator and the refusal of the request
+                // are two different things, and the panel has to be able to
+                // tell them apart.
+                when (val outcome = host.sendUssd(command.code)) {
+                    is UssdOutcome.Answer -> client?.postResult(
+                        """{"ok":true,"response":${JSONObject.quote(outcome.text)}}"""
+                    )
+                    is UssdOutcome.Failed -> client?.postResult(
+                        """{"ok":false,"error":${JSONObject.quote(outcome.reason)}}"""
+                    )
+                }
             }
             is FleetCommand.Journal -> {
                 val entries = host.journal(command.limit)
                 client?.postResult(journalResult(entries))
             }
-            else -> client?.postResult("""{"ok":true}""")
+            // Everything stage 1 does not carry out is refused, and refused
+            // out loud: a command that was not done must not be reported as
+            // done, or the journal of the line grows an event that never
+            // happened.
+            else -> client?.postResult(
+                """{"ok":false,"error":"not implemented in stage 1"}"""
+            )
         }
     }
 }

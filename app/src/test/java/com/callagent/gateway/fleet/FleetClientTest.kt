@@ -71,6 +71,15 @@ class FleetClientTest {
     }
 
     @Test
+    fun `a refused poll is still nothing`() {
+        // The panel does not know this device any more: the poll must not
+        // throw and must not come back with a command.  It is written in the
+        // log, so the reason is not lost.
+        statusCode = 401
+        assertNull(client().pollCommand(1000))
+    }
+
+    @Test
     fun `a command comes back as text`() {
         statusResponse = """{"command":"listen_start"}"""
         assertEquals("""{"command":"listen_start"}""", client().pollCommand(1000))

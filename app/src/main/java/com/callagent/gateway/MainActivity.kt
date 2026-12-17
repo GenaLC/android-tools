@@ -1032,7 +1032,21 @@ class MainActivity : AppCompatActivity() {
                     // running service watches the Fleet preferences and
                     // rebuilds its agent with the new address and the new
                     // secret as soon as this lands.
-                    FleetSettings.save(this, url, deviceId, secret, name, enabled = enabledAtStart)
+                    //
+                    // It is written durably: the code is one-time and the
+                    // panel has already given the secret away, so a process
+                    // that dies right here would leave the phone with
+                    // nothing and no way back without an administrator.
+                    val saved = FleetSettings.save(
+                        this, url, deviceId, secret, name,
+                        enabled = enabledAtStart, durable = true
+                    )
+                    if (!saved) {
+                        runOnUiThread {
+                            onPairingFailed("the pairing could not be saved on the phone")
+                        }
+                        return@Thread
+                    }
                     runOnUiThread { onPairingSucceeded(deviceId, enabledAtStart) }
                 } catch (t: Throwable) {
                     // Throwable, not Exception: an Error that escapes here

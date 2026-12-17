@@ -26,6 +26,28 @@ class FleetStatusTest {
     }
 
     @Test
+    fun `a signal below the weak threshold is weak`() {
+        assertEquals("слабо", FleetStatusJson.signalLabel(-101))
+    }
+
+    @Test
+    fun `a sim without a reading says so in the json`() {
+        // The card of the line shows "no network" on this field, so it has to
+        // be in the report even when there is nothing to report.
+        val status = FleetStatus(
+            deviceId = "gw-abc", deviceName = "Bandit-1001", model = "Pixel 4a",
+            androidRelease = "13", appVersion = "1.4.29", batteryPercent = 63,
+            charging = false,
+            sims = listOf(SimStatus(0, 3, "Beeline", "", "нет сети", null, false)),
+            sipRegistered = true, bridgeState = "IDLE", onlineSinceMs = 1_700_000_000_000,
+            collectedAtMs = 1_700_000_030_000
+        )
+        val json = FleetStatusJson.toJson(status)
+        assertTrue(json.contains("\"dbm\":null"))
+        assertTrue(json.contains("\"label\":\"нет сети\""))
+    }
+
+    @Test
     fun `status carries every sim of the device`() {
         val status = FleetStatus(
             deviceId = "gw-abc", deviceName = "Bandit-1001", model = "Pixel 4a",

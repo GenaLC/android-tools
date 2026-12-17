@@ -41,21 +41,39 @@ class FleetSettings(
             )
         }
 
+        /**
+         * Write the settings down.
+         *
+         * A pairing is written durably, and nothing else is: the code is
+         * one-time, the panel has already given the secret away, and a
+         * process that dies right after the pairing would leave the panel
+         * with a line and the phone with nothing — and no way back without
+         * an administrator.  commit() writes the file before it returns;
+         * apply() would only keep the values in memory, and they would be
+         * gone with the process.
+         *
+         * It answers whether the write went through.
+         */
         fun save(
             context: Context,
             serverUrl: String,
             deviceId: String,
             deviceSecret: String,
             deviceName: String,
-            enabled: Boolean
-        ) {
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            enabled: Boolean,
+            durable: Boolean = false
+        ): Boolean {
+            val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(KEY_URL, serverUrl)
                 .putString(KEY_ID, deviceId)
                 .putString(KEY_SECRET, deviceSecret)
                 .putString(KEY_NAME, deviceName)
                 .putBoolean(KEY_ENABLED, enabled)
-                .apply()
+            if (!durable) {
+                editor.apply()
+                return true
+            }
+            return editor.commit()
         }
 
         /** Forget the secret: the device has to be paired again. */
