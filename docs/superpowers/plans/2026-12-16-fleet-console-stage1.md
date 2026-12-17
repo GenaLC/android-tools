@@ -2519,6 +2519,48 @@ git init && git add . && git commit -m "feat: каркас панели — ко
   - `auth.session_cookie(response, user_id, settings)` / `auth.current_user(request)` — сессия в подписанной cookie.
   - `auth.router` — `GET /login` (страница входа), `POST /auth/telegram` (проверка подписи Telegram, вход, редирект на `/`; если аккаунт ещё не привязан — редирект обратно на `/login?pending=1`).
 
+**Исправление (добавлено 17.12.2026 — найдено при проверке Task 17, до развёртывания):**
+
+Виджет Telegram при атрибуте `data-auth-url` делает переход
+`location.href = <auth-url>?<поля>`, то есть **GET с параметрами в query
+string**: это видно в исходнике `https://telegram.org/js/telegram-widget.js`
+(`onAuthUser` собирает `authUrl` и присваивает его `location.href`). Маршрут
+`POST /auth/telegram` на такой запрос отвечает `405 Method Not Allowed`
+(проверено на собранном приложении: `GET /auth/telegram?id=42&hash=…` → 405,
+`Allow: POST`). **Вход в панель не работает вовсе.** Тесты Task 10 этого не
+ловили: они сами отправляют POST-форму, а настоящий виджет с настоящим ботом
+не запускался ни разу.
+
+Что сделать:
+
+1. `app/templates/login.html`: убрать `data-auth-url="/auth/telegram"`,
+   поставить `data-onauth="onTelegramAuth(user)"` (форма из документации
+   виджета: https://core.telegram.org/widgets/login-legacy) и определить
+   функцию `onTelegramAuth(user)`, которая создаёт скрытую форму
+   `method="post" action="/auth/telegram"` ровно из полей объекта `user`
+   (каждое поле — свой `<input type="hidden">`) и отправляет её. Ответ 303
+   браузер проходит сам, `fetch` и разбор ответа не нужны.
+2. **Ни одного лишнего поля в форме.** Подпись считается по всем полям, кроме
+   `hash`, поэтому любое добавленное поле (в том числе CSRF-токен и кнопка с
+   `name`) ломает подпись. Значения отправляются как есть.
+3. Маршрут `POST /auth/telegram` и существующие тесты маршрута **не
+   меняются**. Подпись остаётся в теле POST и не попадает ни в журнал
+   доступа Caddy, ни в историю браузера — в отличие от GET с параметрами,
+   где она лежала бы в поле `uri` постоянно.
+4. Новые тесты в `tests/test_auth.py`:
+   - страница `/login` содержит `data-onauth=` и **не** содержит
+     `data-auth-url`;
+   - `GET /auth/telegram?id=42&hash=…` отвечает 405 — контракт «страница
+     доставляет данные POST-ом» зафиксирован, чтобы его не «починили»
+     добавлением GET-маршрута, который вернёт подпись в журнал.
+5. Коммит:
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add app/templates/login.html tests/test_auth.py
+git commit -m "fix: вход через Telegram — виджет отдаёт данные POST-ом"
+```
+
 - [ ] **Step 1: Написать падающий тест**
 
 ```python
@@ -4845,8 +4887,15 @@ git commit -m "fix: лимит попыток привязки — счётчи�
    него: одного `docker-compose.yml` недостаточно.
 2. `deploy/.env` (рядом с `docker-compose.yml`): `FLEET_BOT_TOKEN`,
    `FLEET_SECRET_KEY`, `FLEET_BOOTSTRAP_TELEGRAM_ID`,
-   `FLEET_BASE_URL=https://<домен>`
-3. DNS: A-запись домена на IP сервера. Caddy сам берёт сертификат.
+   `FLEET_BOT_NAME=<имя бота без @>`,
+   `FLEET_BASE_URL=https://<домен>`.
+   Без `FLEET_BOT_NAME` виджет входа на `/login` не рисуется: имя бота
+   подставляется в `data-telegram-login`, и с пустым значением кнопки нет.
+3. DNS: A-запись домена на IP сервера. Caddy сам берёт сертификат. В
+   @BotFather отправьте `/setdomain` и укажите домен панели: без привязки
+   домена к боту виджет входа не работает
+   (https://core.telegram.org/widgets/login-legacy, «Linking your domain to
+   the bot»).
 4. fail2ban: `cp deploy/fail2ban/filter.conf /etc/fail2ban/filter.d/fleet.conf && cp deploy/fail2ban/jail.conf /etc/fail2ban/jail.d/fleet.conf && systemctl reload fail2ban`
    — файлы копируются поимённо: `*.conf` утащил бы `jail.conf` в `filter.d/`.
 5. Бэкап: `sqlite3 data/fleet.db ".backup /var/backups/fleet-$(date +%F).db"`
@@ -4855,9 +4904,11 @@ git commit -m "fix: лимит попыток привязки — счётчи�
    --forwarded-allow-ips=<адрес контейнера caddy>` — именно адрес, а не `*`:
    при `*` uvicorn берёт первую запись `X-Forwarded-For`, то есть ту, что
    прислал клиент, если перед Caddy когда-нибудь появится CDN или в Caddyfile
-   настроят `trusted_proxies`. Подсеть compose и статический адрес `caddy`
-   заданы в `deploy/docker-compose.yml`; если подсеть занята на VPS, поменяйте
-   её в двух местах — в сети и в `--forwarded-allow-ips`.
+   настроят `trusted_proxies`. Подсеть compose и статические адреса заданы в
+   `deploy/docker-compose.yml`; если подсеть занята на VPS, поменяйте в этом
+   файле четыре литерала: `subnet` в блоке `ipam`, `ipv4_address` у `caddy`,
+   `ipv4_address` у `app` и `--forwarded-allow-ips` — статические адреса
+   обязаны лежать внутри новой подсети, иначе Compose их не примет.
 
 ## На телефоне
 
@@ -4878,6 +4929,30 @@ cd ~/Desktop/Minimax/fleet-console
 git add deploy/Dockerfile deploy/docker-compose.yml deploy/Caddyfile \
         deploy/fail2ban/filter.conf deploy/fail2ban/jail.conf README.md
 git commit -m "feat: развёртывание — Docker, Caddy, fail2ban, инструкция"
+```
+
+**Раунд правок (добавлен 17.12.2026 — по инструкции нельзя развернуть работающую панель):**
+
+README уже закоммичен, но развёртывание по нему не даёт работающего входа:
+
+- в списке `deploy/.env` нет `FLEET_BOT_NAME` — без него виджет входа на
+  `/login` не рисуется (проверено: `app/templates/login.html:7` подставляет
+  `settings.bot_name`, а `app/config.py:15,39` даёт по умолчанию `""`);
+- не сказано про `/setdomain` в @BotFather, без которого виджет не работает;
+- «поменяйте её в двух местах» неверно: в `deploy/docker-compose.yml` четыре
+  литерала (`subnet`, `ipv4_address` у `caddy`, `ipv4_address` у `app`,
+  `--forwarded-allow-ips`), и статические адреса обязаны лежать внутри новой
+  подсети.
+
+Что сделать: привести README к тексту выше (пункты 2, 3 и 6), а комментарий у
+`ipam` в `deploy/docker-compose.yml` — к тому же перечню (в файле адреса
+стоят **выше** блока `ipam`, слово «ниже» там неверно). Фильтр fail2ban не
+трогать: маршрут входа остаётся `POST /auth/telegram`.
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add README.md deploy/docker-compose.yml
+git commit -m "fix: развёртывание — инструкция привязки домена и имени бота"
 ```
 
 ---
