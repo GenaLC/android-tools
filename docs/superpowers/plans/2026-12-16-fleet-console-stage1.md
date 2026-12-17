@@ -3805,11 +3805,16 @@ git commit -m "feat: админка — агенты, линии, функции
 
 ## На VPS
 
-1. `cp deploy/docker-compose.yml /opt/fleet/` и `docker compose up -d`
-2. `.env`: `FLEET_BOT_TOKEN`, `FLEET_SECRET_KEY`, `FLEET_BOOTSTRAP_TELEGRAM_ID`,
+1. Скопируйте репозиторий целиком в `/opt/fleet/` и запустите
+   `cd /opt/fleet && docker compose -f deploy/docker-compose.yml up -d`.
+   Контекст сборки — корень репозитория, поэтому `deploy/` должен лежать внутри
+   него: одного `docker-compose.yml` недостаточно.
+2. `deploy/.env` (рядом с `docker-compose.yml`): `FLEET_BOT_TOKEN`,
+   `FLEET_SECRET_KEY`, `FLEET_BOOTSTRAP_TELEGRAM_ID`,
    `FLEET_BASE_URL=https://<домен>`
 3. DNS: A-запись домена на IP сервера. Caddy сам берёт сертификат.
-4. fail2ban: `cp deploy/fail2ban/*.conf /etc/fail2ban/filter.d/ && cp deploy/fail2ban/jail.conf /etc/fail2ban/jail.d/ && systemctl reload fail2ban`
+4. fail2ban: `cp deploy/fail2ban/filter.conf /etc/fail2ban/filter.d/fleet.conf && cp deploy/fail2ban/jail.conf /etc/fail2ban/jail.d/fleet.conf && systemctl reload fail2ban`
+   — файлы копируются поимённо: `*.conf` утащил бы `jail.conf` в `filter.d/`.
 5. Бэкап: `sqlite3 data/fleet.db ".backup /var/backups/fleet-$(date +%F).db"`
 
 ## На телефоне
@@ -3826,7 +3831,9 @@ Expected: конфигурация читается без ошибок.
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add . && git commit -m "feat: развёртывание — Docker, Caddy, fail2ban, инструкция"
+git add deploy/Dockerfile deploy/docker-compose.yml deploy/Caddyfile \
+        deploy/fail2ban/filter.conf deploy/fail2ban/jail.conf README.md
+git commit -m "feat: развёртывание — Docker, Caddy, fail2ban, инструкция"
 ```
 
 ---
