@@ -6,7 +6,7 @@
 
 **Architecture:** Телефон сам выходит на панель по HTTPS (никаких входящих соединений к телефону) и держит один канал: телеметрия уходит POST-ом, команды приходят long-poll-ом, поток аудио/кадров — отдельной длинной загрузкой. Панель — FastAPI + SQLite + Jinja/HTMX, SSE для живых обновлений. Права проверяются на сервере перед каждой командой.
 
-**Tech Stack:** Приложение — Kotlin, minSdk 24, compile/target 35, JDK 17, Gradle 8.9, AGP 8.7.3, JUnit 4, **без новых рантайм-зависимостей** (в test-скоупе — одна: `org.json`, см. Task 0). Панель — Python 3.12, FastAPI, uvicorn, sqlite3 (WAL), Jinja2, HTMX, itsdangerous, pytest + httpx.
+**Tech Stack:** Приложение — Kotlin, minSdk 24, compile/target 35, JDK 17, Gradle 8.9, AGP 8.7.3, JUnit 4, **без новых рантайм-зависимостей** (в test-скоупе — одна: `org.json`, см. Task 0). Панель — Python 3.12, FastAPI, uvicorn, sqlite3 (WAL), Jinja2, HTMX, itsdangerous, python-multipart (нужен Starlette для разбора форм, см. Task 10), pytest + httpx.
 
 ## Global Constraints
 
@@ -2505,7 +2505,10 @@ git init && git add . && git commit -m "feat: каркас панели — ко
 - Create: `~/Desktop/Minimax/fleet-console/app/auth.py`
 - Create: `~/Desktop/Minimax/fleet-console/app/templates/login.html`
 - Modify: `~/Desktop/Minimax/fleet-console/app/main.py` (подключить `auth.router`)
+- Modify: `~/Desktop/Minimax/fleet-console/pyproject.toml` (добавить `python-multipart`)
 - Test: `~/Desktop/Minimax/fleet-console/tests/test_auth.py`
+
+**Зависимость:** `POST /auth/telegram` читает тело через `await request.form()`, а Starlette 1.10 проверяет `parse_options_header is not None` **до** разбора `Content-Type` — без пакета `python-multipart` вызов падает `AssertionError` даже на `application/x-www-form-urlencoded`, который присылает виджет Telegram. Поэтому `python-multipart` входит в зависимости времени выполнения панели и должен быть объявлен в `pyproject.toml` (иначе установка в Docker на Task 17 даст панель, падающую на каждом входе). Ограничение «без новых рантайм-зависимостей» относится к приложению на Kotlin, не к панели.
 
 **Interfaces:**
 - Consumes: `app.config.Settings`, `app.db`.
@@ -2795,7 +2798,7 @@ Expected: 8 passed.
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add app/auth.py app/templates/login.html app/main.py tests/test_auth.py
+git add app/auth.py app/templates/login.html app/main.py pyproject.toml tests/test_auth.py
 git commit -m "feat: вход через Telegram и привязка аккаунтов"
 ```
 
