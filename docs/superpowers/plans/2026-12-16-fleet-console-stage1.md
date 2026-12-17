@@ -3062,6 +3062,7 @@ git commit -m "feat: права — линии и функции по каждо
 **Files:**
 - Create: `~/Desktop/Minimax/fleet-console/app/agent_api.py`
 - Modify: `~/Desktop/Minimax/fleet-console/app/main.py` (подключить `agent_api.router`)
+- Modify: `~/Desktop/Minimax/fleet-console/app/hub.py` (эксклюзивность long-poll, предел очереди результатов)
 - Test: `~/Desktop/Minimax/fleet-console/tests/test_agent_api.py`
 
 **Interfaces:**
@@ -3078,12 +3079,46 @@ git commit -m "feat: права — линии и функции по каждо
 
   Устройство опознаётся по своему секрету: `Authorization: Bearer <secret>`,
   панель ищет `sha256(secret)` в `devices.secret_hash`. Отдельного `device_id` в
-  заголовке не нужно — он приходит в теле ответа на `/agent/pair`.
+  заголовке не нужно — он приходит в теле ответа на `/agent/pair`. Схема
+  `Bearer` регистронезависима (RFC 7235).
+
+  Четыре правила, которые делают модуль безопасным для публичного VPS, — все
+  четыре проверены замерами, а не рассуждением:
+
+  1. **Ни одного блокирующего вызова на цикле событий.** `pair`, `hello`,
+     `status`, `result` и `stream` — `async def` (им нужно прочитать тело), но
+     вся работа с SQLite вынесена в синхронные функции и вызывается через
+     `asyncio.to_thread`. Замер до правки: при удержанной пишущей блокировке
+     `POST /agent/status` блокировал **весь** цикл на 5,54 с и отвечал 500, а
+     `GET /login` отвечал с задержкой 5,84 с. `poll` остаётся синхронным `def`
+     — он и так выполняется в рабочем потоке.
+  2. **Один long-poll на устройство.** `hub.acquire_poll()` не блокирует: если
+     слот занят, `poll` сразу отвечает `204`. Замер до правки: 45 параллельных
+     `poll?timeout=10` с одного секрета задерживали `/login` на 9,02 с (пул
+     anyio — 40 потоков). После правки `/login` отвечает за 0,00 с, в полёте
+     остаётся один опрос.
+  3. **Таймаут опроса конечен и неотрицателен.** `min(float(raw), 60)` давал
+     `nan` для `timeout=nan`, а `queue.get(timeout=nan)` не истекает никогда:
+     40 таких опросов с одного секрета парковали все 40 потоков, `/login`
+     переставал отвечать, и даже завершение процесса зависало. Теперь
+     нечисловое, нефинитное и отрицательное значения дают 400.
+  4. **Привязка отвечает одинаково на любую неудачу** и не расходует код: по
+     разнице «bad or expired code» / «bad secret» анонимный вызывающий узнавал,
+     жив ли код, не сжигая его, и мог перебрать шестизначное пространство.
+     Теперь любой отказ — `400 {"detail": "pairing refused"}`, а `used_at`
+     пишется только при успехе.
+
+  Тело любого запроса обязано быть JSON-объектом: не-JSON, пустое тело, строка
+  и массив отвечают 400, а не 500 — в том числе до аутентификации на
+  `/agent/pair`. `/agent/hello` не переименовывает линию: её назвал
+  администратор, а телефон сообщает только модель, версию ОС и версию
+  приложения, и отсутствующий ключ не затирает колонку.
 
 - [ ] **Step 1: Написать падающий тест**
 
 ```python
 import hashlib
+import time
 
 from fastapi.testclient import TestClient
 
@@ -3092,12 +3127,23 @@ from app.db import connect, migrate
 from app.hub import Hub
 from conftest import _settings
 
+AUTH = {"Authorization": "Bearer s3cret"}
+
 
 def make_client(tmp_path):
     conn = connect(tmp_path / "fleet.db")
     migrate(conn)
     app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
     return app, conn
+
+
+def _seeded(tmp_path):
+    """A client and one line whose secret is «s3cret»."""
+    app, conn = make_client(tmp_path)
+    conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line',?)",
+                 (hashlib.sha256(b"s3cret").hexdigest(),))
+    conn.commit()
+    return app, conn, TestClient(app)
 
 
 def test_a_device_pairs_with_a_code(tmp_path):
@@ -3190,22 +3236,130 @@ def test_a_malformed_poll_timeout_is_refused(tmp_path):
     response = client.get("/agent/poll?timeout=abc",
                            headers={"Authorization": "Bearer s3cret"})
     assert response.status_code == 400
+
+
+def test_a_non_finite_poll_timeout_is_refused(tmp_path):
+    app, conn, client = _seeded(tmp_path)
+    for raw in ("nan", "inf", "-inf"):
+        # A command is already waiting, so a broken parse answers at once
+        # instead of hanging this test: the old code returned 200 here, the
+        # fixed code refuses before it ever reaches the queue.
+        app.state.hub.queue_command("gw-1", "listen_start", {})
+        response = client.get(f"/agent/poll?timeout={raw}", headers=AUTH)
+        assert response.status_code == 400, raw
+
+
+def test_a_negative_poll_timeout_is_refused(tmp_path):
+    app, conn, client = _seeded(tmp_path)
+    for raw in ("-1", "-0.5"):
+        response = client.get(f"/agent/poll?timeout={raw}", headers=AUTH)
+        assert response.status_code == 400, raw
+
+
+def test_a_second_poll_for_one_device_does_not_wait(tmp_path):
+    app, conn, client = _seeded(tmp_path)
+    app.state.hub.queue_command("gw-1", "listen_start", {})
+    assert app.state.hub.acquire_poll("gw-1") is True    # someone is waiting
+    started = time.monotonic()
+    response = client.get("/agent/poll?timeout=5", headers=AUTH)
+    waited = time.monotonic() - started
+    app.state.hub.release_poll("gw-1")
+    assert response.status_code == 204
+    assert waited < 2, f"the second poll waited {waited:.1f} s for the slot"
+    # The refused poll must not have taken the command: it is still queued.
+    again = client.get("/agent/poll?timeout=1", headers=AUTH)
+    assert again.status_code == 200
+    assert again.json()["command"] == "listen_start"
+
+
+def test_a_live_code_and_a_dead_code_look_the_same(tmp_path):
+    app, conn = make_client(tmp_path)
+    conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line','x')")
+    conn.execute("INSERT INTO pairing_codes(code, device_id, created_at, expires_at)"
+                 " VALUES('123456','gw-1',0,9999999999999)")
+    conn.commit()
+    client = TestClient(app)
+    dead = client.post("/agent/pair", json={
+        "code": "000000", "device_secret": "a1b2c3d4e5f60718293a4b5c6d7e8f90"})
+    live = client.post("/agent/pair", json={"code": "123456", "device_secret": "short"})
+    assert dead.status_code == live.status_code == 400
+    assert dead.json() == live.json()
+    # The refused probe must not burn the code: the real phone can still pair.
+    good = client.post("/agent/pair", json={
+        "code": "123456", "device_secret": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "model": "Pixel 4a", "os": "13", "app_version": "1.4.29"})
+    assert good.status_code == 200
+    assert good.json()["device_id"] == "gw-1"
+
+
+def test_a_body_that_is_not_an_object_is_refused(tmp_path):
+    app, conn, client = _seeded(tmp_path)
+    # Pairing has no secret yet, so a malformed body must still answer 400.
+    assert client.post("/agent/pair", content=b"not json").status_code == 400
+    assert client.post("/agent/status", content=b"", headers=AUTH).status_code == 400
+    assert client.post("/agent/status", json=["a", "list"],
+                       headers=AUTH).status_code == 400
+    assert client.post("/agent/status", json="a string",
+                       headers=AUTH).status_code == 400
+
+
+def test_the_stream_needs_the_secret(tmp_path):
+    app, conn, client = _seeded(tmp_path)
+    assert client.get("/agent/stream").status_code == 401
+    assert client.get("/agent/stream", headers=AUTH).status_code == 501
+
+
+def test_unread_results_do_not_pile_up(tmp_path):
+    from app.hub import RESULT_LIMIT
+
+    app, conn, client = _seeded(tmp_path)
+    for n in range(100):
+        assert client.post("/agent/result", json={"ok": True, "n": n},
+                           headers=AUTH).status_code == 200
+    kept = [app.state.hub.take_result("gw-1") for _ in range(100)]
+    assert sum(1 for r in kept if r is not None) == RESULT_LIMIT
+    # The oldest answers went first; the newest ones are still there.
+    assert kept[0]["n"] == 100 - RESULT_LIMIT
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_agent_api.py -v`
-Expected: FAILED — 7 failed. `app.main` уже существует с Task 9, поэтому падения не на импорте: маршрутов `/agent/*` ещё нет, и каждый запрос отвечает 404 вместо ожидаемых 200/400/401.
+Expected: FAILED. Модуль уже существует, поэтому падения поведенческие, а не на
+импорте: **7 failed, 7 passed**, и ни один тест не зависает — именно так
+проверено на копии репозитория. Падают ровно новые тесты:
+
+- `test_a_non_finite_poll_timeout_is_refused` — `nan`, `inf`, `-inf` отдают 200
+  (команда уже ждала в очереди), а не 400;
+- `test_a_negative_poll_timeout_is_refused` — `ValueError: 'timeout' must be a
+  non-negative number` из `hub.take_command`, то есть 500, а не 400;
+- `test_a_second_poll_for_one_device_does_not_wait` — `AttributeError: 'Hub'
+  object has no attribute 'acquire_poll'`;
+- `test_a_live_code_and_a_dead_code_look_the_same` — мёртвый код отвечает
+  `bad or expired code`, живой с коротким секретом — `bad secret`;
+- `test_a_body_that_is_not_an_object_is_refused` — 500 на не-JSON, пустом теле,
+  строке и массиве;
+- `test_the_stream_needs_the_secret` — `501 == 401`, то есть поток отвечает
+  без секрета;
+- `test_unread_results_do_not_pile_up` — `ImportError: cannot import name
+  'RESULT_LIMIT' from 'app.hub'`.
+
+(Если запустить этот файл на базе до Task 12, падают все 14: маршрутов
+`/agent/*` ещё нет, и каждый запрос отвечает 404.)
 
 - [ ] **Step 3: Реализовать шину и эндпойнты**
 
-Шина `Hub` уже создана в Task 9 — здесь добавляются эндпойнты, которые ею пользуются.
+Шина `Hub` создана в Task 9; здесь она получает два свойства, которых у неё не
+было: один long-poll на устройство и предел очереди результатов. Оба — в
+`app/hub.py`, оба проверяются тестами этой задачи.
 
 `app/agent_api.py`:
 
 ```python
+import asyncio
 import hashlib
 import json
+import math
 import time
 
 from fastapi import APIRouter, HTTPException, Request
@@ -3213,13 +3367,16 @@ from fastapi.responses import Response
 
 router = APIRouter()
 
+# What the phone reports about itself, and the column each answer lands in.
+_REPORTED = (("model", "model"), ("os_version", "os"), ("app_version", "app_version"))
+
 
 def _device_by_secret(request: Request) -> str:
     """The device that sent this request, found by its secret."""
     conn = request.app.state.db
     header = request.headers.get("Authorization", "")
-    secret = header[7:] if header.startswith("Bearer ") else ""
-    if not secret:
+    scheme, _, secret = header.partition(" ")
+    if scheme.lower() != "bearer" or not secret:
         raise HTTPException(status_code=401, detail="no secret")
     digest = hashlib.sha256(secret.encode()).hexdigest()
     row = conn.execute("SELECT id FROM devices WHERE secret_hash = ?",
@@ -3229,55 +3386,75 @@ def _device_by_secret(request: Request) -> str:
     return row["id"]
 
 
-@router.post("/agent/pair")
-async def pair(request: Request):
-    """Exchange a one-time code for the device secret."""
-    body = await request.json()
-    conn = request.app.state.db
+async def _body(request: Request) -> dict:
+    """The request body as an object; anything else is the caller's mistake."""
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad body")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="bad body")
+    return body
+
+
+def _poll_timeout(raw: str) -> float:
+    """Seconds to wait: finite, never negative, never more than a minute.
+
+    `queue.get(timeout=nan)` never returns, so an unbounded wait would hold a
+    worker thread forever and forty of them would leave the panel unable to
+    answer or even to shut down; a negative one raises instead of answering.
+    """
+    try:
+        value = float(raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad timeout")
+    if not math.isfinite(value) or value < 0:
+        raise HTTPException(status_code=400, detail="bad timeout")
+    return min(value, 60)
+
+
+def _store_reported(conn, device_id: str, body: dict, extra: dict) -> None:
+    """Write what the phone reported about itself.
+
+    A key the phone did not send leaves its column alone — an absent key must
+    not blank what the administrator sees.  The line's name is never taken
+    from the body: the administrator named it.  The column names come from
+    `extra` and `_REPORTED`, never from the request.
+    """
+    fields = dict(extra)
+    for column, key in _REPORTED:
+        if key in body:
+            fields[column] = str(body[key])
+    assignments = ", ".join(f"{column} = ?" for column in fields)
+    conn.execute(f"UPDATE devices SET {assignments} WHERE id = ?",
+                 (*fields.values(), device_id))
+    conn.commit()
+
+
+def _pair(conn, body: dict) -> dict:
+    """The pairing itself; runs on a worker thread, not on the event loop."""
     code = str(body.get("code", ""))
+    secret = str(body.get("device_secret", ""))
     row = conn.execute(
         "SELECT device_id, expires_at, used_at FROM pairing_codes WHERE code = ?",
         (code,)).fetchone()
     now = int(time.time() * 1000)
-    if row is None or row["used_at"] or row["expires_at"] < now:
-        raise HTTPException(status_code=400, detail="bad or expired code")
-    secret = str(body.get("device_secret", ""))
-    if len(secret) < 16:
-        raise HTTPException(status_code=400, detail="bad secret")
+    live = row is not None and not row["used_at"] and row["expires_at"] >= now
+    if not live or len(secret) < 16:
+        # One answer for every failure, and the code stays unused: a caller
+        # who can tell a dead code from a live one could sweep the six-digit
+        # space without burning it, and a refused probe must not cost the real
+        # phone its code.
+        raise HTTPException(status_code=400, detail="pairing refused")
     digest = hashlib.sha256(secret.encode()).hexdigest()
-    # The phone reports what it is; the agent never calls /agent/hello, so
-    # this is the only place those columns get filled.  The line's name stays
-    # as the administrator typed it — the phone does not rename the line.
-    conn.execute(
-        "UPDATE devices SET secret_hash = ?, paired_at = ?, model = ?,"
-        " os_version = ?, app_version = ? WHERE id = ?",
-        (digest, now, str(body.get("model", "")), str(body.get("os", "")),
-         str(body.get("app_version", "")), row["device_id"]))
+    _store_reported(conn, row["device_id"], body,
+                    {"secret_hash": digest, "paired_at": now})
     conn.execute("UPDATE pairing_codes SET used_at = ? WHERE code = ?", (now, code))
     conn.commit()
     return {"device_id": row["device_id"]}
 
 
-@router.post("/agent/hello")
-async def hello(request: Request):
-    conn = request.app.state.db
-    device_id = _device_by_secret(request)
-    body = await request.json()
-    conn.execute(
-        "UPDATE devices SET name = ?, model = ?, os_version = ?, app_version = ?,"
-        " last_seen_ms = ? WHERE id = ?",
-        (str(body.get("name", "")), str(body.get("model", "")),
-         str(body.get("os", "")), str(body.get("app_version", "")),
-         int(time.time() * 1000), device_id))
-    conn.commit()
-    return {"ok": True}
-
-
-@router.post("/agent/status")
-async def status(request: Request):
-    conn = request.app.state.db
-    device_id = _device_by_secret(request)
-    body = await request.json()
+def _store_status(conn, device_id: str, body: dict) -> None:
     now = int(time.time() * 1000)
     conn.execute(
         "INSERT INTO device_status(device_id, payload, collected_at) VALUES(?,?,?)"
@@ -3286,6 +3463,29 @@ async def status(request: Request):
         (device_id, json.dumps(body), now))
     conn.execute("UPDATE devices SET last_seen_ms = ? WHERE id = ?", (now, device_id))
     conn.commit()
+
+
+@router.post("/agent/pair")
+async def pair(request: Request):
+    """Exchange a one-time code for the device secret."""
+    body = await _body(request)
+    return await asyncio.to_thread(_pair, request.app.state.db, body)
+
+
+@router.post("/agent/hello")
+async def hello(request: Request):
+    device_id = await asyncio.to_thread(_device_by_secret, request)
+    body = await _body(request)
+    await asyncio.to_thread(_store_reported, request.app.state.db, device_id, body,
+                            {"last_seen_ms": int(time.time() * 1000)})
+    return {"ok": True}
+
+
+@router.post("/agent/status")
+async def status(request: Request):
+    device_id = await asyncio.to_thread(_device_by_secret, request)
+    body = await _body(request)
+    await asyncio.to_thread(_store_status, request.app.state.db, device_id, body)
     return {"ok": True}
 
 
@@ -3293,11 +3493,16 @@ async def status(request: Request):
 def poll(request: Request):
     """Wait for a command.  Empty answer means: nothing to do."""
     device_id = _device_by_secret(request)
+    timeout = _poll_timeout(request.query_params.get("timeout", "25"))
+    hub = request.app.state.hub
+    if not hub.acquire_poll(device_id):
+        # One long-poll per device: a second waiter would split the command
+        # stream and hold a worker thread for nothing.
+        return Response(status_code=204)
     try:
-        timeout = min(float(request.query_params.get("timeout", 25)), 60)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="bad timeout")
-    command = request.app.state.hub.take_command(device_id, timeout)
+        command = hub.take_command(device_id, timeout)
+    finally:
+        hub.release_poll(device_id)
     if command is None:
         return Response(status_code=204)
     return command
@@ -3305,16 +3510,93 @@ def poll(request: Request):
 
 @router.post("/agent/result")
 async def result(request: Request):
-    device_id = _device_by_secret(request)
-    body = await request.json()
+    device_id = await asyncio.to_thread(_device_by_secret, request)
+    body = await _body(request)
     request.app.state.hub.put_result(device_id, body)
     return {"ok": True}
 
 
 @router.get("/agent/stream")
-def stream(request: Request):
+async def stream(request: Request):
+    await asyncio.to_thread(_device_by_secret, request)
     # Stage 1: the channel exists, the bytes arrive in stages 2 and 3.
     return Response(status_code=501)
+```
+
+`app/hub.py` — файл заменяется целиком:
+
+```python
+import queue
+import threading
+
+# A line whose answers nobody reads must not fill the panel's memory: once a
+# device passes this many unread results, the oldest ones are dropped.
+RESULT_LIMIT = 64
+
+
+class Hub:
+    """The live link between the panel and the devices."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._commands: dict[str, queue.Queue] = {}
+        self._results: dict[str, queue.Queue] = {}
+        self._streams: set[tuple[str, str]] = set()
+        self._polling: set[str] = set()
+
+    def _q(self, store: dict, device_id: str) -> queue.Queue:
+        with self._lock:
+            if device_id not in store:
+                store[device_id] = queue.Queue()
+            return store[device_id]
+
+    def queue_command(self, device_id: str, command: str, args: dict) -> None:
+        self._q(self._commands, device_id).put({"command": command, "args": args})
+
+    def take_command(self, device_id: str, timeout: float):
+        try:
+            return self._q(self._commands, device_id).get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def put_result(self, device_id: str, result: dict) -> None:
+        results = self._q(self._results, device_id)
+        while results.qsize() >= RESULT_LIMIT:
+            try:
+                results.get_nowait()
+            except queue.Empty:
+                break
+        results.put(result)
+
+    def take_result(self, device_id: str):
+        try:
+            return self._q(self._results, device_id).get_nowait()
+        except queue.Empty:
+            return None
+
+    def acquire_poll(self, device_id: str) -> bool:
+        """Take the one long-poll slot of a device; False when it is taken."""
+        with self._lock:
+            if device_id in self._polling:
+                return False
+            self._polling.add(device_id)
+            return True
+
+    def release_poll(self, device_id: str) -> None:
+        with self._lock:
+            self._polling.discard(device_id)
+
+    def register_stream(self, device_id: str, channel: str) -> None:
+        with self._lock:
+            self._streams.add((device_id, channel))
+
+    def unregister_stream(self, device_id: str, channel: str) -> None:
+        with self._lock:
+            self._streams.discard((device_id, channel))
+
+    def has_stream(self, device_id: str, channel: str) -> bool:
+        with self._lock:
+            return (device_id, channel) in self._streams
 ```
 
 В `app/main.py`, в `create_app`:
@@ -3327,14 +3609,14 @@ def stream(request: Request):
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_agent_api.py -v`
-Expected: 7 passed.
+Expected: 14 passed. Полный набор (`python3 -m pytest tests -v`) — 38 passed.
 
 - [ ] **Step 5: Закоммитить**
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add app/agent_api.py app/main.py tests/test_agent_api.py
-git commit -m "feat: API агента и шина команд"
+git add app/agent_api.py app/hub.py app/main.py tests/test_agent_api.py
+git commit -m "fix: границы long-poll, единый отказ привязки, работа с БД вне цикла событий"
 ```
 
 ---
@@ -3364,6 +3646,13 @@ git commit -m "feat: API агента и шина команд"
   случаен: агент без доступа получает 403 и не может перебором выяснить, какие
   линии существуют, а админ на несуществующей линии получает 404, а не команду
   в очередь несуществующему устройству.
+
+  Ответ телефона не несёт идентификатора команды, поэтому `_run_command`
+  сначала вычищает очередь результатов линии: всё, что там лежит, — ответы на
+  команды, от которых панель уже отказалась (`pending: true`). Остаточное
+  ограничение — ответ, пришедший с опозданием прямо во время ожидания
+  следующей команды, будет приписан ей; в этапе 1 оно записывается в журнал
+  как известное, а не чинится: идентификатор потребовал бы правки приложения.
 
 - [ ] **Step 1: Написать падающий тест**
 
@@ -3493,6 +3782,13 @@ def _device_or_404(conn, device_id: str):
 def _run_command(request: Request, device_id: str, command: str, args: dict):
     """Send a command to the phone and wait a little for the answer."""
     hub = request.app.state.hub
+    # The phone's answer carries no command id (spec §5 does not require one),
+    # so anything left in the queue belongs to a command the panel already gave
+    # up on.  Drop it first, or this command would read a stale answer as its
+    # own.  What remains is a late answer arriving during this wait; that is
+    # recorded as a known limitation, not fixed here.
+    while hub.take_result(device_id) is not None:
+        pass
     hub.queue_command(device_id, command, args)
     deadline = time.monotonic() + RESULT_WAIT_SEC
     while time.monotonic() < deadline:
@@ -3948,6 +4244,14 @@ git commit -m "feat: админка — агенты, линии, функции
 **Interfaces:**
 - Produces: `docker compose up -d` на VPS; домен с TLS от Caddy; fail2ban на
   хосте, смотрящий в логи Caddy.
+- Требование к `filter.conf` и `jail.conf`: правило должно ловить **и**
+  неудачные попытки входа (`POST /auth/telegram`), **и** неудачные попытки
+  привязки (`POST /agent/pair` с ответом 400). Код привязки — шесть цифр в
+  окне десять минут (спецификация §8.3), поэтому перебор без ограничения
+  скорости — реальная атака: панель отвечает на любую неудачу одинаковым 400
+  (Task 12), но это не мешает перебирать. `jail.conf` обязан банить IP после
+  пяти неудач за десять минут на час. В `Caddyfile` доступ должен логироваться
+  в файл, который читает jail: без `log` фильтр не увидит ни одного запроса.
 
 - [ ] **Step 1: Написать инструкцию развёртывания в README**
 
