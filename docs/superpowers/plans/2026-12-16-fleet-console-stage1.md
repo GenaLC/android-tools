@@ -3852,7 +3852,10 @@ git commit -m "feat: развёртывание — Docker, Caddy, fail2ban, и�
 cd ~/Desktop/Minimax/gsm2sip
 export JAVA_HOME=/opt/homebrew/opt/openjdk@17
 export ANDROID_HOME="$HOME/Library/Android/sdk"; export PATH="$JAVA_HOME/bin:$PATH"
-rm -rf app/build/intermediates/dex app/build/intermediates/project_dex_archive
+# Полная очистка, а не rm -rf отдельных intermediates: внешний процесс
+# дублирует файлы в app/build (копии вида `card_bg 2.xml`), и следующая сборка
+# падает на :app:parseDebugLocalResources. Лечит только clean.
+./gradlew clean
 ./gradlew testDebugUnitTest assembleRelease --no-daemon
 SKIP_INSTALL=1 ./build.sh release
 ```
@@ -3864,7 +3867,7 @@ SKIP_INSTALL=1 ./build.sh release
 ```bash
 cd ~/Desktop/Minimax/fleet-console
 FLEET_BOT_TOKEN=test FLEET_SECRET_KEY=dev-secret FLEET_BOOTSTRAP_TELEGRAM_ID=1 \
-  FLEET_BOT_NAME=fleet_test_bot uvicorn app.main:create_app --factory --port 8080
+  FLEET_BOT_NAME=fleet_test_bot .venv/bin/uvicorn app.main:create_app --factory --port 8080
 ```
 
 Проверить: `/login` отдаёт страницу, `/` требует входа, `POST /auth/telegram`
