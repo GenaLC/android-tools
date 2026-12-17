@@ -3124,7 +3124,7 @@ def test_the_status_needs_the_secret(tmp_path):
 def test_a_queued_command_is_handed_over(tmp_path):
     app, conn = make_client(tmp_path)
     conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line',?)",
-                 (hashlib.sha256(b"s3cret".encode()).hexdigest(),))
+                 (hashlib.sha256(b"s3cret").hexdigest(),))
     conn.commit()
     app.state.hub.queue_command("gw-1", "listen_start", {})
     client = TestClient(app)
@@ -3137,7 +3137,7 @@ def test_a_queued_command_is_handed_over(tmp_path):
 def test_the_status_is_stored(tmp_path):
     app, conn = make_client(tmp_path)
     conn.execute("INSERT INTO devices(id, name, secret_hash) VALUES('gw-1','Line',?)",
-                 (hashlib.sha256(b"s3cret".encode()).hexdigest(),))
+                 (hashlib.sha256(b"s3cret").hexdigest(),))
     conn.commit()
     client = TestClient(app)
     response = client.post("/agent/status", json={"battery": 50},
