@@ -4778,11 +4778,14 @@ Expected: 3 закреплённых теста Task 16 зелёные; доба
 
 - [ ] **Step 5: Закоммитить**
 
+Раунд 1 (журнал и лимитер) уже закоммичен как
+`fix: админка — журнал показывает кто и к кому; лимит попыток привязки`.
+Раунд 2 (счётчик на адрес клиента, пункт 7) коммитится отдельно:
+
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add app/limiter.py app/agent_api.py app/main.py app/admin_api.py \
-        app/templates/admin.html tests/test_admin_api.py tests/test_agent_api.py
-git commit -m "fix: админка — журнал показывает кто и к кому; лимит попыток привязки"
+git add app/limiter.py app/agent_api.py app/main.py tests/test_agent_api.py
+git commit -m "fix: лимит попыток привязки — счётчик на адрес клиента"
 ```
 
 ---
