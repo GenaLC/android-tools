@@ -3761,12 +3761,26 @@ def test_a_malformed_journal_limit_is_refused(tmp_path):
     app, conn, client = _panel_client(tmp_path, 1)
     _world(conn)
     assert client.get("/api/devices/gw-1/journal?limit=abc").status_code == 400
+
+
+def test_one_line_answers_with_its_card(tmp_path):
+    app, conn, client = _panel_client(tmp_path, 2)
+    _world(conn)
+    conn.execute("INSERT INTO device_status(device_id, payload, collected_at)"
+                 " VALUES('gw-1','{\"battery\":63}',1)")
+    conn.commit()
+    response = client.get("/api/devices/gw-1")
+    assert response.status_code == 200
+    card = response.json()
+    assert card["id"] == "gw-1"
+    assert card["name"] == "One"
+    assert card["status"]["battery"] == 63
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: FAILED — 7 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/400/401/403.
+Expected: FAILED — 8 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/400/401/403.
 
 - [ ] **Step 3: Реализовать**
 
@@ -3812,6 +3826,25 @@ def _device_or_404(conn, device_id: str):
     if row is None:
         raise HTTPException(status_code=404, detail="no such line")
     return row
+
+
+def _card(conn, device_id: str) -> dict:
+    """One line as the dashboard shows it — the shape `GET /api/devices` lists.
+
+    `GET /api/devices/{id}` answers the same object, not a bare id: the brief
+    describes it as «одна линия», and a caller that has to fetch the list to
+    learn anything about the line it just asked for has no use for it.
+    """
+    device = _device_or_404(conn, device_id)
+    status = conn.execute(
+        "SELECT payload, collected_at FROM device_status WHERE device_id = ?",
+        (device_id,)).fetchone()
+    return {
+        "id": device["id"],
+        "name": device["name"],
+        "status": json.loads(status["payload"]) if status else None,
+        "collected_at": status["collected_at"] if status else 0,
+    }
 
 
 async def _payload(request: Request) -> dict:
@@ -3896,25 +3929,14 @@ async def _run_command_async(request: Request, device_id: str, command: str,
 def devices(request: Request):
     user = _user_or_401(request)
     conn = request.app.state.db
-    out = []
-    for device_id in permissions.visible_devices(conn, user["id"]):
-        device = _device_or_404(conn, device_id)
-        status = conn.execute(
-            "SELECT payload, collected_at FROM device_status WHERE device_id = ?",
-            (device_id,)).fetchone()
-        out.append({
-            "id": device["id"],
-            "name": device["name"],
-            "status": json.loads(status["payload"]) if status else None,
-            "collected_at": status["collected_at"] if status else 0,
-        })
-    return out
+    return [_card(conn, device_id)
+            for device_id in permissions.visible_devices(conn, user["id"])]
 
 
 @router.get("/api/devices/{device_id}")
 def device(request: Request, device_id: str):
     _prepare(request, device_id, "view")
-    return {"id": device_id}
+    return _card(request.app.state.db, device_id)
 
 
 @router.get("/api/devices/{device_id}/journal")
@@ -3997,7 +4019,7 @@ async def events(request: Request):
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: 7 passed. Полный набор (`python3 -m pytest tests -v`) — 45 passed.
+Expected: 8 passed. Полный набор (`python3 -m pytest tests -v`) — 46 passed.
 
 - [ ] **Step 5: Закоммитить**
 
