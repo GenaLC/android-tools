@@ -1642,3 +1642,306 @@ curl -s -o /dev/null -w 'страница входа: %{http_code}\n' https://lu
 Telegram», открывает бота по ссылке или QR-коду и жмёт Start. Первый вошедший
 станет администратором; закрепление `FLEET_BOOTSTRAP_TELEGRAM_ID` на его
 Telegram id — отдельное решение заказчика.
+
+---
+
+### Task 6: Правки по итогам финального ревью
+
+**Files:**
+- Modify: `app/bot_api.py`
+- Modify: `app/main.py`
+- Modify: `app/auth.py`
+- Modify: `app/templates/login.html`
+- Modify: `README.md`
+- Modify: `deploy/docker-compose.yml`
+- Modify: `deploy/Caddyfile`
+- Modify: `tests/test_bot_api.py`
+- Modify: `tests/test_login_flow.py`
+
+**Interfaces:**
+- Consumes: всё, что построено в Task 1–5.
+- Produces: повторную регистрацию вебхука при попытке входа, сообщение об ошибке на странице входа, предупреждение о нескольких воркерах при старте, тест на истёкший код, README и комментарии `deploy/` без упоминания виджета.
+
+- [ ] **Step 1: Написать тесты**
+
+В `tests/test_login_flow.py` добавить импорт
+
+```python
+from app.logins import PendingLogins
+```
+
+и тест
+
+```python
+def test_an_expired_code_is_reported_as_expired(tmp_path):
+    client, app = _client(tmp_path)
+    # Срок жизни нулевой: код уходит из памяти сразу после создания.
+    app.state.logins = PendingLogins(ttl_sec=0.0)
+    client.post("/auth/telegram/start", follow_redirects=False)
+    response = client.get("/auth/telegram/status")
+    assert response.json() == {"state": "expired"}
+    assert client.cookies.get("fleet-session") is None
+```
+
+В `tests/test_bot_api.py` добавить `import logging` и пять тестов:
+
+```python
+def test_a_login_retries_the_webhook_after_a_failed_start(tmp_path, monkeypatch):
+    calls = []
+
+    def flaky(token, url, secret):
+        calls.append(url)
+        if len(calls) == 1:
+            raise telegram.TelegramError("setWebhook: HTTP 401")
+
+    monkeypatch.setattr(telegram, "set_webhook", flaky)
+    app, conn = _app(tmp_path, base_url="https://panel.example")
+    with TestClient(app) as client:
+        assert client.get("/login").status_code == 200
+        response = client.post("/auth/telegram/start", follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == "/login"
+        assert client.cookies.get("fleet-login") is not None
+    assert len(calls) == 2
+
+
+def test_a_login_is_refused_while_the_webhook_cannot_be_registered(tmp_path,
+                                                                   monkeypatch):
+    def boom(token, url, secret):
+        raise telegram.TelegramError("setWebhook: HTTP 401")
+
+    monkeypatch.setattr(telegram, "set_webhook", boom)
+    app, conn = _app(tmp_path, base_url="https://panel.example")
+    with TestClient(app) as client:
+        response = client.post("/auth/telegram/start", follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == "/login?error=bot"
+        assert client.cookies.get("fleet-login") is None
+        body = client.get("/login").text
+        assert "Не удалось связаться с ботом Telegram" in body
+        assert "Войти через Telegram" in body
+
+
+def test_a_registered_webhook_is_not_registered_again(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(telegram, "set_webhook",
+                        lambda token, url, secret: calls.append(url))
+    app, conn = _app(tmp_path, base_url="https://panel.example")
+    with TestClient(app) as client:
+        client.post("/auth/telegram/start", follow_redirects=False)
+        client.post("/auth/telegram/start", follow_redirects=False)
+    assert len(calls) == 1
+
+
+def test_the_start_does_not_touch_telegram_over_http(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(telegram, "set_webhook",
+                        lambda token, url, secret: calls.append(url))
+    app, conn = _app(tmp_path)
+    with TestClient(app) as client:
+        response = client.post("/auth/telegram/start", follow_redirects=False)
+    assert response.status_code == 303
+    assert calls == []
+
+
+def test_several_workers_are_reported_at_startup(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    app, conn = _app(tmp_path)
+    with caplog.at_level(logging.WARNING):
+        with TestClient(app):
+            pass
+    assert "WEB_CONCURRENCY" in caplog.text
+```
+
+- [ ] **Step 2: Запустить тесты и убедиться, что они падают**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+.venv/bin/python -m pytest tests/test_login_flow.py tests/test_bot_api.py -q
+```
+
+Ожидание: падают ровно три теста — `test_a_login_retries_the_webhook_after_a_failed_start`
+(вебхук вызван один раз, а не два), `test_a_login_is_refused_while_the_webhook_cannot_be_registered`
+(переход на `/login`, а не на `/login?error=bot`) и
+`test_several_workers_are_reported_at_startup` (в журнале нет слова `WEB_CONCURRENCY`).
+Остальные три теста проходят и до правки: они стерегут поведение, которое не должно
+появиться или пропасть.
+
+- [ ] **Step 3: Реализовать повторную регистрацию вебхука**
+
+В `app/bot_api.py` добавить константу и функцию, а декоратор маршрута перевести на константу:
+
+```python
+WEBHOOK_PATH = "/bot/webhook"
+
+
+async def register_webhook(app) -> bool:
+    """Поставить вебхук Telegram.
+
+    False — адрес панели не https или Telegram недоступен; что делать дальше,
+    решает вызывающий.  Секрет вебхука выводится из ключа сессий.
+    """
+    settings = app.state.settings
+    if not settings.base_url.startswith("https://"):
+        return False
+    try:
+        await asyncio.to_thread(
+            telegram.set_webhook, settings.bot_token,
+            settings.base_url + WEBHOOK_PATH,
+            telegram.webhook_secret(settings.secret_key))
+    except telegram.TelegramError as exc:
+        log.warning("setWebhook failed: %s", exc)
+        return False
+    return True
+```
+
+Декоратор маршрута становится `@router.post(WEBHOOK_PATH)`; путь не меняется.
+
+В `app/main.py`:
+
+- убрать локальную константу `WEBHOOK_PATH` и импортировать её вместе с функцией:
+  `from .bot_api import WEBHOOK_PATH, register_webhook`; добавить `import os`;
+- в `create_app` выставить `app.state.webhook_ready = False` — lifespan при
+  `TestClient` без контекстного менеджера не запускается, а атрибут нужен маршруту;
+- lifespan привести к виду:
+
+```python
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    settings = app.state.settings
+    if settings.base_url.startswith("https://"):
+        app.state.webhook_ready = await register_webhook(app)
+    else:
+        log.warning("FLEET_BASE_URL is not https: the Telegram webhook is not set")
+    workers = _configured_workers()
+    if workers > 1:
+        log.warning(
+            "WEB_CONCURRENCY=%s: login codes live in one process, "
+            "run a single worker", workers)
+    yield
+```
+
+- добавить рядом с `_lifespan`:
+
+```python
+def _configured_workers() -> int:
+    """Сколько воркеров попросил uvicorn; 1, если значение не число."""
+    try:
+        return int(os.environ.get("WEB_CONCURRENCY", "1"))
+    except ValueError:
+        return 1
+```
+
+В `app/auth.py` добавить импорт `from .bot_api import register_webhook`, передать в
+контекст страницы `"error": request.query_params.get("error")` и переписать маршрут:
+
+```python
+@router.post("/auth/telegram/start")
+async def auth_telegram_start(request: Request):
+    """Начать вход: выдать код и ссылку на бота."""
+    settings = request.app.state.settings
+    logins = request.app.state.logins
+    old = _login_code(request)
+    if (settings.base_url.startswith("https://")
+            and not request.app.state.webhook_ready):
+        if await register_webhook(request.app):
+            request.app.state.webhook_ready = True
+        else:
+            # Без вебхука код не подтвердить: старый код тоже бесполезен.
+            if old:
+                logins.discard(old)
+            response = RedirectResponse("/login?error=bot", status_code=303)
+            _drop_login_cookie(response, settings)
+            return response
+    if old:
+        # Браузер начал новый вход: старый код больше не нужен.
+        logins.discard(old)
+    address = request.client.host if request.client is not None else ""
+    try:
+        code = logins.create(address)
+    except TooManyLogins:
+        raise HTTPException(status_code=429, detail="too many logins")
+    response = RedirectResponse("/login", status_code=303)
+    login_cookie(response, code, settings)
+    return response
+```
+
+- [ ] **Step 4: Показать ошибку на странице входа**
+
+В `app/templates/login.html` в ветке `{% else %}` (кода нет) перед формой добавить:
+
+```html
+  {% if error == "bot" %}
+  <p class="note note--bad">Не удалось связаться с ботом Telegram: панель не смогла
+     зарегистрировать вебхук. Проверьте <code>FLEET_BOT_TOKEN</code> и
+     <code>FLEET_BASE_URL</code> и попробуйте снова.</p>
+  {% endif %}
+```
+
+- [ ] **Step 5: Привести README и комментарии deploy в соответствие**
+
+В `README.md`, пункт 2 раздела «На VPS», сразу после фразы про `FLEET_BASE_URL`
+добавить:
+
+```markdown
+   Если при старте вебхук поставить не удалось, панель повторит попытку при
+   следующем нажатии «Войти через Telegram»; если и она не удалась, страница
+   входа скажет об этом, а код не выдаст.
+```
+
+В конец пункта 6 того же раздела добавить:
+
+```markdown
+   Коды входа живут в памяти процесса, поэтому панель запускается одним
+   воркером uvicorn: не добавляйте `--workers` и не задавайте `WEB_CONCURRENCY`
+   больше 1. При нескольких воркерах вебхук и опрос браузера попадают в разные
+   процессы, и вход не подтверждается; при `WEB_CONCURRENCY` больше 1 панель
+   пишет об этом предупреждение в журнал при старте.
+```
+
+В `deploy/docker-compose.yml` комментарий у `FLEET_BOT_NAME` заменить на:
+
+```yaml
+      # Имя пользователя бота в Telegram (без @): из него строится глубокая
+      # ссылка https://t.me/<бот>?start=<код>. Без имени страница /login
+      # покажет сообщение вместо кнопки входа.
+```
+
+В `deploy/Caddyfile` комментарий про отсутствие CSP заменить на:
+
+```
+	# Content-Security-Policy здесь нет намеренно: страница входа несёт
+	# инлайновый скрипт опроса и инлайновый SVG с QR-кодом, а строгий CSP
+	# потребовал бы вынести скрипт в файл и описать его хешем. CSP вернётся
+	# в этапе 2 вместе с этим переносом.
+```
+
+Поведение Caddy и Compose не меняется — только комментарии.
+
+- [ ] **Step 6: Запустить тесты и убедиться, что они проходят**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+.venv/bin/python -m pytest tests/test_login_flow.py tests/test_bot_api.py -q
+```
+
+Ожидание: все тесты обоих файлов проходят.
+
+- [ ] **Step 7: Прогнать весь набор**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+.venv/bin/python -m pytest tests -q
+```
+
+Ожидание: `160 passed`.
+
+- [ ] **Step 8: Закоммитить**
+
+```bash
+cd ~/Desktop/Minimax/fleet-console
+git add app/bot_api.py app/main.py app/auth.py app/templates/login.html README.md \
+    deploy/docker-compose.yml deploy/Caddyfile tests/test_bot_api.py tests/test_login_flow.py
+git -c user.name="GenaLC" -c user.email="genadiyromanov02@gmail.com" \
+    commit -m "fix: вебхук повторяется при входе, предупреждение о воркерах"
+```
