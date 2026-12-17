@@ -3244,9 +3244,12 @@ git commit -m "feat: API агента и шина команд"
 - [ ] **Step 1: Написать падающий тест**
 
 ```python
+from fastapi.testclient import TestClient
+
 from app.db import connect, migrate
 from app.hub import Hub
 from app.main import create_app
+from conftest import _session_for, _settings
 
 
 def _panel_client(tmp_path, user_id):
@@ -3254,8 +3257,8 @@ def _panel_client(tmp_path, user_id):
     conn = connect(tmp_path / "fleet.db")
     migrate(conn)
     app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
-    client = app.test_client()
-    client.set_cookie("fleet-session", _session_for(app, user_id))
+    client = TestClient(app)
+    client.cookies.set("fleet-session", _session_for(app, user_id))
     return app, conn, client
 
 
@@ -3277,13 +3280,13 @@ def test_an_agent_only_sees_the_lines_granted_to_them(tmp_path):
     _world(conn)
     response = client.get("/api/devices")
     assert response.status_code == 200
-    assert [d["id"] for d in response.get_json()] == ["gw-1"]
+    assert [d["id"] for d in response.json()] == ["gw-1"]
 
 
 def test_anonymous_has_no_access(tmp_path):
     app, conn, client = _panel_client(tmp_path, 2)
     _world(conn)
-    response = app.test_client().get("/api/devices")
+    response = TestClient(app).get("/api/devices")
     assert response.status_code == 401
 
 
@@ -3309,13 +3312,13 @@ def test_ussd_is_allowed_for_an_admin(tmp_path, monkeypatch):
     _world(conn)
     response = client.post("/api/devices/gw-1/ussd", json={"code": "*100#"})
     assert response.status_code == 200
-    assert response.get_json()["pending"] is True
+    assert response.json()["pending"] is True
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_panel_api.py -v`
-Expected: FAILED — 404 или ModuleNotFoundError.
+Expected: FAILED — 5 failed. Маршрутов `/api/*` ещё нет, поэтому каждый запрос отвечает 404 вместо ожидаемых 200/401/403.
 
 - [ ] **Step 3: Реализовать**
 
@@ -3377,6 +3380,18 @@ def _run_command(request: Request, device_id: str, command: str, args: dict):
     return {"ok": False, "pending": True}
 
 
+async def _run_command_async(request: Request, device_id: str, command: str,
+                             args: dict):
+    """The same wait, off the event loop.
+
+    `_run_command` sleeps in a loop, and an `async def` endpoint runs on the
+    event loop: a ten-second wait there would stall every other request,
+    including the SSE stream.  The sync endpoints already run in the
+    threadpool, so they keep calling `_run_command` directly.
+    """
+    return await asyncio.to_thread(_run_command, request, device_id, command, args)
+
+
 @router.get("/api/devices")
 def devices(request: Request):
     user = _user_or_401(request)
@@ -3418,7 +3433,8 @@ async def send_sms(request: Request, device_id: str):
     text = str(body.get("text", ""))
     if not to:
         raise HTTPException(status_code=400, detail="no recipient")
-    return _run_command(request, device_id, "send_sms", {"to": to, "text": text})
+    return await _run_command_async(
+        request, device_id, "send_sms", {"to": to, "text": text})
 
 
 @router.post("/api/devices/{device_id}/ussd")
@@ -3428,7 +3444,7 @@ async def ussd(request: Request, device_id: str):
     code = str(body.get("code", "")).strip()
     if not code:
         raise HTTPException(status_code=400, detail="no code")
-    return _run_command(request, device_id, "ussd", {"code": code})
+    return await _run_command_async(request, device_id, "ussd", {"code": code})
 
 
 @router.post("/api/devices/{device_id}/listen")
@@ -3487,7 +3503,8 @@ Expected: 5 passed.
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add . && git commit -m "feat: API панели — карточки, журнал, SMS, USSD, прослушка"
+git add app/panel_api.py app/main.py tests/test_panel_api.py
+git commit -m "feat: API панели — карточки, журнал, SMS, USSD, прослушка"
 ```
 
 ---
