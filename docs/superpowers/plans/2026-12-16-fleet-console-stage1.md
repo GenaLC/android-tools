@@ -4252,7 +4252,8 @@ def test_the_dashboard_shows_a_card_per_line(tmp_path):
     permissions.set_grant(conn, 2, "gw-1", None)
     conn.execute("INSERT INTO device_status(device_id, payload, collected_at)"
                  " VALUES('gw-1','{\"battery\":63,"
-                 "\"sims\":[{\"carrier\":\"Beeline\"}]}',1)")
+                 "\"sims\":[{\"carrier\":\"Beeline\","
+                 "\"network_type\":\"LTE\"}]}',1)")
     conn.commit()
     client = TestClient(app)
     client.cookies.set("fleet-session", _session_for(app, 2))
@@ -4261,12 +4262,65 @@ def test_the_dashboard_shows_a_card_per_line(tmp_path):
     body = response.text
     assert "Bandit-1001" in body
     assert "Beeline" in body
+    # Spec §5: operator, number, network type and signal, per SIM.
+    assert "LTE" in body
+
+
+def test_an_anonymous_visitor_is_sent_to_the_login_page(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    client = TestClient(app)
+    response = client.get("/", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
+
+
+def test_an_agent_who_may_only_look_gets_no_menu(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    _agent(conn, 2)
+    _device(conn, "gw-1", "Bandit-1001")
+    permissions.set_grant(conn, 2, "gw-1", None)
+    # Everything but `view` is taken away; USSD and the remote screen were
+    # never the agent's to have.
+    for capability in ("call_log", "sms_read", "sms_send", "listen"):
+        permissions.set_capability(conn, 2, capability, False)
+    conn.commit()
+    client = TestClient(app)
+    client.cookies.set("fleet-session", _session_for(app, 2))
+    body = client.get("/").text
+    assert "Bandit-1001" in body
+    # Spec §5: an item the user may not use is not shown at all, and a menu
+    # with nothing in it would look like a broken button.
+    assert "⋯" not in body
+
+
+def test_a_malformed_sims_value_does_not_break_the_page(tmp_path):
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    _agent(conn, 2)
+    _device(conn, "gw-1", "Bandit-1001")
+    permissions.set_grant(conn, 2, "gw-1", None)
+    # `/agent/status` stores the phone's body as it arrives and checks nothing
+    # about its shape, so one bad device must not take the dashboard down for
+    # everyone else.
+    conn.execute("INSERT INTO device_status(device_id, payload, collected_at)"
+                 " VALUES('gw-1','{\"battery\":63,\"sims\":5}',1)")
+    conn.commit()
+    client = TestClient(app)
+    client.cookies.set("fleet-session", _session_for(app, 2))
+    response = client.get("/")
+    assert response.status_code == 200
+    assert "Bandit-1001" in response.text
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_pages.py -v`
-Expected: FAILED — 404: маршрута `GET /` ещё нет.
+Expected: FAILED — 4 failed: маршрута `GET /` ещё нет, поэтому каждый запрос отвечает 404 вместо 200/303.
 
 - [ ] **Step 3: Реализовать**
 
@@ -4275,8 +4329,20 @@ Expected: FAILED — 404: маршрута `GET /` ещё нет.
 карточек, зелёная/серая точка SIP, «нет активной SIM» красной рамкой.
 
 `index.html` — сетка карточек; каждая карточка показывает: имя, модель, ОС,
-версию приложения, заряд, чипы SIM (оператор, номер, уровень), точку SIP,
-«N с назад», меню `⋯` с пунктами, разрешёнными текущему пользователю.
+версию приложения, заряд, чипы SIM (оператор, номер, **тип сети**, уровень),
+точку SIP, «N с назад», меню `⋯` с пунктами, разрешёнными текущему пользователю.
+Тип сети — `network_type` из телеметрии: спецификация §5 требует по каждой SIM
+оператора, номер, тип сети и уровень, и карточка без типа сети расходится с ней.
+
+Меню `⋯` показывает только пункты, на которые `permissions.may` даёт право; если
+у пользователя нет ни одного такого пункта, меню не рендерится вовсе — пустое
+меню выглядит как сломанная кнопка.
+
+Тело телеметрии приходит от телефона и хранится как есть: `/agent/status` не
+проверяет его форму, поэтому страница терпит любую. `sims` может отсутствовать,
+быть не списком (`"sims": 5`) или содержать не-объекты — карточка показывает то,
+что есть, и отвечает 200. Одна сломанная линия не должна уводить дашборд у всех
+остальных: `TypeError` на неитерируемом `sims` — это 500 на всю страницу.
 
 «N с назад» считается по `device_status.collected_at`, а если телеметрии ещё
 нет — по `devices.paired_at`: `last_seen_ms` остаётся 0 до первого `status`
@@ -4300,7 +4366,7 @@ Expected: FAILED — 404: маршрута `GET /` ещё нет.
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_pages.py -v`
-Expected: 1 passed.
+Expected: 4 passed. Полный набор (`python3 -m pytest tests -v`) — 59 passed.
 
 - [ ] **Step 5: Закоммитить**
 
@@ -4475,7 +4541,7 @@ SMS, направление, номер, длительность/текст, в
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_device_page.py -v`
-Expected: 3 passed. Полный набор (`python3 -m pytest tests -v`) — 59 passed.
+Expected: 3 passed. Полный набор (`python3 -m pytest tests -v`) — 62 passed.
 
 - [ ] **Step 5: Закоммитить**
 
