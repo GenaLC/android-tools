@@ -4317,11 +4317,13 @@ git commit -m "feat: дашборд карточек линий"
 
 **Files:**
 - Create: `~/Desktop/Minimax/fleet-console/app/templates/device.html`
+- Create: `~/Desktop/Minimax/fleet-console/app/templates/journal.html`
 - Modify: `~/Desktop/Minimax/fleet-console/app/panel_api.py`
 - Test: `~/Desktop/Minimax/fleet-console/tests/test_device_page.py`
 
 **Interfaces:**
-- Produces: `GET /devices/{id}` — страница линии.
+- Produces: `GET /devices/{id}` — страница линии; `GET /devices/{id}/journal` —
+  фрагмент таблицы журнала для HTMX.
 
 - [ ] **Step 1: Написать падающий тест**
 
@@ -4350,12 +4352,64 @@ def test_the_device_page_lists_the_journal(tmp_path):
     response = client.get("/devices/gw-1")
     assert response.status_code == 200
     assert "Журнал" in response.text
+
+
+def test_the_journal_fragment_renders_what_the_phone_answered(tmp_path, monkeypatch):
+    import app.panel_api
+    # No phone is answering here, so the wait must be short.
+    monkeypatch.setattr(app.panel_api, "RESULT_WAIT_SEC", 0.2)
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    _agent(conn, 2)
+    _device(conn, "gw-1", "Bandit-1001")
+    permissions.set_grant(conn, 2, "gw-1", None)
+    conn.commit()
+    answer = {"ok": True, "entries": [
+        {"direction": "IN", "number": "+79990001122", "timestamp": 1700000000000,
+         "duration": 42, "type": "CALL", "text": "", "status": "OK"}]}
+    real_queue = app.state.hub.queue_command
+
+    def queue_and_answer(device_id, command, args):
+        real_queue(device_id, command, args)
+        # The wait drops answers that were already waiting, so the phone's
+        # answer has to arrive after the command is queued.
+        app.state.hub.put_result(device_id, answer)
+
+    monkeypatch.setattr(app.state.hub, "queue_command", queue_and_answer)
+    client = TestClient(app)
+    client.cookies.set("fleet-session", _session_for(app, 2))
+    response = client.get("/devices/gw-1/journal")
+    assert response.status_code == 200
+    body = response.text
+    # An HTML table, not the API's JSON: HTMX swaps the body in as markup.
+    assert "+79990001122" in body
+    assert "42" in body
+
+
+def test_the_journal_fragment_says_so_when_the_phone_does_not_answer(tmp_path,
+                                                                    monkeypatch):
+    import app.panel_api
+    monkeypatch.setattr(app.panel_api, "RESULT_WAIT_SEC", 0.2)
+    conn = connect(tmp_path / "fleet.db")
+    migrate(conn)
+    app = create_app(settings=_settings(tmp_path), db=conn, hub=Hub())
+    _agent(conn, 2)
+    _device(conn, "gw-1", "Bandit-1001")
+    permissions.set_grant(conn, 2, "gw-1", None)
+    conn.commit()
+    client = TestClient(app)
+    client.cookies.set("fleet-session", _session_for(app, 2))
+    response = client.get("/devices/gw-1/journal")
+    assert response.status_code == 200
+    # The command is queued and nothing came back: Russian text, not JSON.
+    assert "не ответил" in response.text
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
 Run: `python3 -m pytest tests/test_device_page.py -v`
-Expected: FAILED — 404.
+Expected: FAILED — 3 failed. Маршрутов `GET /devices/{id}` и `GET /devices/{id}/journal` ещё нет, поэтому каждый запрос отвечает 404.
 
 - [ ] **Step 3: Реализовать**
 
@@ -4365,26 +4419,50 @@ SMS, направление, номер, длительность/текст, в
 
 `GET /devices/{id}` — синхронный `def`, который только читает БД и рендерит
 шаблон. **Сама страница не ждёт телефон:** журнал приходит отдельным HTMX-запросом
-к `GET /api/devices/{id}/journal` уже после загрузки страницы. Иначе страница
-вставала бы на `RESULT_WAIT_SEC` (10 с) при каждом открытии линии, у которой
-нет ответа, — и цикл событий при этом не страдает только потому, что эндпойнт
-синхронный. Формы SMS и USSD отправляются как обычные HTMX-формы: Task 13
-принимает и JSON, и `application/x-www-form-urlencoded`.
+уже после загрузки страницы. Иначе страница вставала бы на `RESULT_WAIT_SEC`
+(10 с) при каждом открытии линии, у которой нет ответа, — и цикл событий при
+этом не страдает только потому, что эндпойнт синхронный. Формы SMS и USSD
+отправляются как обычные HTMX-формы: Task 13 принимает и JSON, и
+`application/x-www-form-urlencoded`.
+
+**Журнал подгружается не из API, а своим фрагментом** `GET /devices/{id}/journal`,
+который рендерит `journal.html`. `/api/devices/{id}/journal` отдаёт JSON, а HTMX
+вставляет тело ответа в страницу как разметку — по плану раньше на месте
+таблицы оказывался сырой JSON. Фрагмент — `async def`: он ждёт телефон до
+`RESULT_WAIT_SEC`, поэтому ждёт на цикле событий, а не в потоке пула; команду
+ставит и ждёт тот же `_run_command`, а право проверяет
+`_prepare_async(request, device_id, "call_log")`.
+
+Что отвечает телефон на команду `journal` (приложение: `FleetAgent.journalResult`
+и `GatewayService.journalJson`): `{"ok": true, "entries": [...]}`, где у каждой
+записи `direction` — `"IN"` или `"OUT"`, `number`, `timestamp` в миллисекундах,
+`duration` в секундах, `type` — `"CALL"` или `"SMS"`, `text` (у SMS) и `status`.
+Если телефон не ответил за `RESULT_WAIT_SEC`, панель отдаёт
+`{"ok": false, "pending": true}` — фрагмент пишет по-русски «Телефон не ответил.»
+и таблицу не рисует. Пустой журнал (`entries: []`) — строка «Журнал пуст.»
+
+Что страница вправе показать, решает `permissions.may(conn, user_id, device_id, …)`:
+форма SMS — только при `sms_send`, поле USSD — только при `ussd` (право
+администратора в любом случае, `ADMIN_ONLY`), фрагмент журнала — только при
+`call_log`. Без сессии страница отвечает `RedirectResponse("/login", status_code=303)`,
+как `GET /` из Task 14; 401 остаётся за API.
 
 Ошибки показываются **по-русски**: `detail` в ответах API английский
 (`"not allowed"`, `"no such line"`, `"no recipient"`), и страница не выводит
-его дословно, а пишет свой текст по коду ответа.
+его дословно, а пишет свой текст по коду ответа: 403 — «Нет доступа к этой
+линии», 404 — «Линия не найдена», 401 — перенаправление на `/login`.
 
 - [ ] **Step 4: Убедиться, что тест проходит**
 
 Run: `python3 -m pytest tests/test_device_page.py -v`
-Expected: 1 passed.
+Expected: 3 passed. Полный набор (`python3 -m pytest tests -v`) — 59 passed.
 
 - [ ] **Step 5: Закоммитить**
 
 ```bash
 cd ~/Desktop/Minimax/fleet-console
-git add app/templates/device.html app/panel_api.py tests/test_device_page.py
+git add app/templates/device.html app/templates/journal.html app/panel_api.py \
+        tests/test_device_page.py
 git commit -m "feat: страница линии — журнал, SMS, USSD"
 ```
 
