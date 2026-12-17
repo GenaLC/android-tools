@@ -3317,8 +3317,12 @@ git commit -m "feat: API агента и шина команд"
   - `GET /events` — SSE: обновления карточек и результаты команд.
 
   Порядок проверки в каждом эндпойнте: **сначала сессия** (иначе 401), потом
-  право на конкретную линию и функцию (иначе 403). Права проверяются на сервере
-  перед каждой командой — телефон новых прав не получает.
+  право на конкретную линию и функцию (иначе 403), и только затем существование
+  линии (иначе 404). Права проверяются на сервере перед каждой командой —
+  телефон новых прав не получает. Порядок «право раньше существования» не
+  случаен: агент без доступа получает 403 и не может перебором выяснить, какие
+  линии существуют, а админ на несуществующей линии получает 404, а не команду
+  в очередь несуществующему устройству.
 
 - [ ] **Step 1: Написать падающий тест**
 
@@ -3500,6 +3504,7 @@ def device(request: Request, device_id: str):
 @router.get("/api/devices/{device_id}/journal")
 def journal(request: Request, device_id: str):
     _may_or_403(request, device_id, "call_log")
+    _device_or_404(request.app.state.db, device_id)
     limit = min(int(request.query_params.get("limit", 100)), 500)
     return _run_command(request, device_id, "journal", {"limit": limit})
 
@@ -3507,6 +3512,7 @@ def journal(request: Request, device_id: str):
 @router.post("/api/devices/{device_id}/sms")
 async def send_sms(request: Request, device_id: str):
     _may_or_403(request, device_id, "sms_send")
+    _device_or_404(request.app.state.db, device_id)
     body = await request.json()
     to = str(body.get("to", "")).strip()
     text = str(body.get("text", ""))
@@ -3519,6 +3525,7 @@ async def send_sms(request: Request, device_id: str):
 @router.post("/api/devices/{device_id}/ussd")
 async def ussd(request: Request, device_id: str):
     _may_or_403(request, device_id, "ussd")
+    _device_or_404(request.app.state.db, device_id)
     body = await request.json()
     code = str(body.get("code", "")).strip()
     if not code:
@@ -3529,12 +3536,14 @@ async def ussd(request: Request, device_id: str):
 @router.post("/api/devices/{device_id}/listen")
 def listen_start(request: Request, device_id: str):
     _may_or_403(request, device_id, "listen")
+    _device_or_404(request.app.state.db, device_id)
     return _run_command(request, device_id, "listen_start", {})
 
 
 @router.delete("/api/devices/{device_id}/listen")
 def listen_stop(request: Request, device_id: str):
     _may_or_403(request, device_id, "listen")
+    _device_or_404(request.app.state.db, device_id)
     return _run_command(request, device_id, "listen_stop", {})
 
 
@@ -3850,6 +3859,18 @@ Expected: FAILED — 3 failed. Маршрутов `/admin/*` ещё нет, по
 Форма возможностей в `admin.html` не предлагает `permissions.ADMIN_ONLY`
 (`ussd`, `remote_screen`, `manage`) для агентов: `permissions.may()` откажет в
 любом случае, и выданная галочка была бы ложью.
+
+`POST /admin/users/{id}/capabilities` обязан привести `allowed` к настоящему
+`bool` **до** вызова `permissions.set_capability`: закреплённая реализация
+приводит значение по истинности, поэтому строка `"false"` из формы сохранилась
+бы как `1`, и «забрать функцию» превратилось бы в «выдать функцию» — измерено:
+`set_capability(conn, 2, "listen", "false")` даёт `may() == True`. Приводите
+явно: `allowed is True or str(allowed).strip().lower() in ("1", "true", "on", "yes")`.
+
+Если целевой пользователь не админ, а `capability` входит в
+`permissions.ADMIN_ONLY`, эндпойнт отвечает 400: `permissions.may()` всё равно
+откажет, и молча сохранённая строка только вводила бы администратора в
+заблуждение.
 
 В `app/main.py`, в `create_app`:
 
